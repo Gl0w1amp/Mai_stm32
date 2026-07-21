@@ -567,18 +567,35 @@ void UsbTxGuard_Give(void)
   }
 }
 
-void CDC_AbortTx(uint8_t ch)
+uint8_t CDC_AbortTx(uint8_t ch)
 {
   extern USBD_CDC_ACM_HandleTypeDef CDC_ACM_Class_Data[];
+  uint8_t status = (uint8_t)USBD_OK;
+
   if (ch >= NUMBER_OF_CDC)
   {
-    return;
+    return (uint8_t)USBD_FAIL;
   }
-  CDC_ACM_Class_Data[ch].TxState = 0U;
+
+  /* Serialize endpoint recovery with CDC/HID submissions. Clearing TxState
+   * while another task owns the shared USB TX path can make two callers submit
+   * concurrently and corrupt the class/PCD endpoint state. */
+  if (UsbTxGuard_Take(0u) == 0u)
+  {
+    return (uint8_t)USBD_BUSY;
+  }
+
   if (hUsbDevice.dev_state == USBD_STATE_CONFIGURED)
   {
-    (void)USBD_LL_FlushEP(&hUsbDevice, CDC_IN_EP[ch]);
+    status = (uint8_t)USBD_LL_FlushEP(&hUsbDevice, CDC_IN_EP[ch]);
   }
+  if (status == (uint8_t)USBD_OK)
+  {
+    CDC_ACM_Class_Data[ch].TxState = 0U;
+  }
+
+  UsbTxGuard_Give();
+  return status;
 }
 
 //void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
