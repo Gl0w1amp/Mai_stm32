@@ -323,6 +323,11 @@ uint8_t LED_RxFramePush(const uint8_t *data, uint16_t len)
 static uint8_t led_command_expected_length(uint8_t cmd)
 {
 	switch (cmd) {
+	case ResetCommand:
+	case SetEnableResponse:
+	case SetDisableResponse:
+	case SetDcUpdate:
+		return 1u;
 	case SetLedGs8Bit: return 5u;
 	case SetLedGs8BitMulti: return 7u;
 	case SetLedGs8BitMultiFade: return 8u;
@@ -383,6 +388,15 @@ void LED_Task_Process(const uint8_t *data, uint16_t len){
 			}
 		}
 		switch(cmd){
+		case ResetCommand:
+		case SetEnableResponse:
+		case SetDisableResponse:
+		case SetDcUpdate:
+			/* Preserve pre-1.6.1 initialization compatibility. These commands
+			 * have historically been acknowledged no-ops on this controller;
+			 * they do not reset the MCU or change response/Dot Correction state. */
+			res_init(0u, AckStatus_Ok, AckReport_Ok);
+			break;
 		case SetLedGs8Bit:
 			if (req.index < BUTTON_LED_COUNT) {
 				LED_NotifyHostControl(HAL_GetTick());

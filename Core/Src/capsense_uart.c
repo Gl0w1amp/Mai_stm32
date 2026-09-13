@@ -191,6 +191,37 @@ void capsense_uart_stream_reset(void)
 	capsense_uart_stream_tail = 0;
 }
 
+/* Return 2 for a framed but ambiguous packet: consume it without publishing
+ * misaligned sensor values or treating a healthy idle stream as UART errors. */
+static uint8_t capsense_process_frame(uint8_t *frame)
+{
+	if (capsense_protocol_version != 0u) {
+		return (uint8_t)(capsense_data_proc(frame) || capsense_data_proc_legacy(frame));
+	}
+#if CAPSENSE_UART_PROTOCOL_HINT == 1
+	return (uint8_t)capsense_data_proc(frame);
+#elif CAPSENSE_UART_PROTOCOL_HINT == 2
+	return (uint8_t)capsense_data_proc_legacy(frame);
+#else
+	uint8_t sum = serial_checksum_sum(frame, 69u);
+	uint8_t checksum_ok = (uint8_t)((sum == frame[69]) ||
+			((uint8_t)(capsense_checksum_last + sum) == frame[69]));
+	uint8_t legacy_offset = (frame[1] == 0u) ?
+			capsense_detect_legacy_payload_offset(frame) : 0u;
+
+	if ((checksum_ok != 0u) && (legacy_offset != 0u)) {
+		/* Repeating an identical collision is not independent evidence. Keep
+		 * tracking rolling checksum continuity, but do not lock either protocol
+		 * or publish either payload until an unambiguous frame arrives. */
+		capsense_checksum_last = frame[69];
+		capsense_protocol1_confirm_count = 0u;
+		capsense_protocol2_confirm_count = 0u;
+		return 2u;
+	}
+	return (uint8_t)(capsense_data_proc(frame) || capsense_data_proc_legacy(frame));
+#endif
+}
+
 void capsense_uart_stream_feed(const uint8_t *data, uint16_t len,
 		uint16_t *accepted_frames_out, uint16_t *rejected_frames_out)
 {
@@ -238,13 +269,12 @@ void capsense_uart_stream_feed(const uint8_t *data, uint16_t len,
 			continue;
 		}
 
-		/* A valid checksum is decisive. Always try v1 first: v1 payload byte zero
-		 * produces the same 00 00 prefix as legacy and must not be locked to v2. */
-		packet_ok = (uint8_t) (capsense_data_proc(frame) ||
-				capsense_data_proc_legacy(frame));
+		packet_ok = capsense_process_frame(frame);
 
 		if (packet_ok != 0u) {
-			accepted_frames++;
+			if (packet_ok == 1u) {
+				accepted_frames++;
+			}
 			capsense_uart_stream_drop(CAPSENSE_UART_FRAME_SIZE);
 		} else {
 			rejected_frames++;

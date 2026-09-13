@@ -223,6 +223,7 @@ If any byte in the frame (except Sync) is `0xE0` or `0xD0`, it is escaped:
 
 | Cmd | Name | Payload | Description |
 |:---|:---|:---|:---|
+| `0x10`, `0x7D`, `0x7E`, `0x3B` | Compatibility initialization commands | None | Acknowledge success, matching firmware before v1.6.1. These are no-ops: no MCU reset, response suppression, or dot-correction update. |
 | `0x31` | `SetLedGs8Bit` | `[Idx] [R] [G] [B]` | Set LED `Idx` to color immediately. |
 | `0x32` | `SetLedGs8BitMulti` | `[Start] [Count] [Skip] [R] [G] [B]` | Set a range of LEDs to the same color immediately. |
 | `0x33` | `SetLedGs8BitMultiFade` | `[Start] [Count] [Skip] [R] [G] [B] [Speed]` | Fade a range of LEDs to color.<br>**Speed**: `4095 / speed * 8` ticks. |
@@ -232,3 +233,9 @@ If any byte in the frame (except Sync) is `0xE0` or `0xD0`, it is escaped:
 `SetLedGs8Bit`, `SetLedGs8BitMulti`, `SetLedGs8BitMultiFade`, and
 `SetLedGsUpdate` enter the button LED `host controlled` state. Read-only board
 information and EEPROM commands do not change the local button LED state.
+
+WS2812 DMA errors and missing completions are recovered by the LED task. An
+in-flight transfer older than 10 ms is stopped before its DMA buffer is rebuilt;
+the latest requested colors are retransmitted. The error ISR only records the
+fault. Unknown UART commands still return `CommandUnknown`, and recognized
+commands with an incorrect length return `ParamError`.

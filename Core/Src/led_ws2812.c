@@ -6,6 +6,9 @@
 #define WS2812_HIGH 143
 #define WS2812_LOW 67
 #define LED_WS2812_DMA_LENGTH (64u + NUM_LED * 24u + 64u)
+/* A complete 16-LED frame is below 1 ms. Allow scheduler/IRQ jitter before
+ * recovering a missing completion; tick zero is a valid start timestamp. */
+#define LED_WS2812_DMA_TIMEOUT_MS 10u
 
 static const uint8_t gamma8[256] = {
   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   1,   1,   1,   1,
@@ -31,6 +34,8 @@ uint16_t WS2812_data_DMA_buffer[64 + NUM_LED * 24 + 64];
 
 static volatile uint8_t led_refresh_pending = 0u;
 static volatile uint8_t led_dma_active = 0u;
+static volatile uint8_t led_dma_error = 0u;
+static uint32_t led_dma_start_tick = 0u;
 
 void LED_set(uint8_t led_no,uint8_t r,uint8_t g,uint8_t b){
 	if(led_no >= BUTTON_LED_COUNT){
@@ -73,6 +78,8 @@ static void led_try_start_refresh(void)
 		return;
 	}
 	led_dma_active = 1u;
+	led_dma_error = 0u;
+	led_dma_start_tick = HAL_GetTick();
 	led_refresh_pending = 0u;
 	critical_section_exit(primask);
 
@@ -85,10 +92,40 @@ static void led_try_start_refresh(void)
 
 	primask = critical_section_enter();
 	led_refresh_pending = 1u;
-	if (status != HAL_BUSY) {
-		led_dma_active = 0u;
-	}
+	/* Even a failed start may have changed HAL state. Recover hardware before
+	 * rebuilding this shared DMA buffer. BUSY is covered by the same watchdog. */
+	led_dma_active = 1u;
+	led_dma_error = (uint8_t)(status != HAL_BUSY);
 	critical_section_exit(primask);
+}
+
+static uint8_t led_recover_dma(void)
+{
+	DMA_HandleTypeDef *dma = htim3.hdma[TIM_DMA_ID_CC2];
+	uint32_t primask = critical_section_enter();
+
+	/* This G4 HAL's Stop_DMA / Abort_IT are nonblocking. Mask the completion
+	 * ISR while stopping and clearing its pending flags, otherwise an old
+	 * completion could release ownership of the next frame's buffer. */
+	if (dma == NULL) {
+		critical_section_exit(primask);
+		return 0u;
+	}
+	__HAL_TIM_DISABLE_DMA(&htim3, TIM_DMA_CC2);
+	__HAL_DMA_DISABLE_IT(dma, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+	__HAL_DMA_DISABLE(dma);
+	if (HAL_TIM_PWM_Stop_DMA(&htim3, TIM_CHANNEL_2) != HAL_OK) {
+		critical_section_exit(primask);
+		return 0u;
+	}
+	__HAL_DMA_CLEAR_FLAG(dma, __HAL_DMA_GET_GI_FLAG_INDEX(dma));
+	HAL_NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+	__HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0u);
+	led_dma_error = 0u;
+	led_dma_active = 0u;
+	led_refresh_pending = 1u;
+	critical_section_exit(primask);
+	return 1u;
 }
 
 void LED_refresh(void)
@@ -101,12 +138,21 @@ void LED_refresh(void)
 
 void LED_ServiceRefresh(void)
 {
+	if ((led_dma_active != 0u) &&
+			((led_dma_error != 0u) ||
+			 ((uint32_t)(HAL_GetTick() - led_dma_start_tick) >= LED_WS2812_DMA_TIMEOUT_MS))) {
+		if (led_recover_dma() == 0u) {
+			return;
+		}
+	}
 	led_try_start_refresh();
 }
 
 void led_ws2812_notify_dma_complete(void)
 {
-	led_dma_active = 0u;
+	if (led_dma_error == 0u) {
+		led_dma_active = 0u;
+	}
 }
 
 void led_ws2812_reset(void)
@@ -114,6 +160,18 @@ void led_ws2812_reset(void)
 	memset(WS2812_data_DMA_buffer, 0, sizeof(WS2812_data_DMA_buffer));
 	led_refresh_pending = 0u;
 	led_dma_active = 0u;
+	led_dma_error = 0u;
+	led_dma_start_tick = 0u;
+}
+
+void HAL_TIM_ErrorCallback(TIM_HandleTypeDef *htim)
+{
+	if ((htim != NULL) && (htim->Instance == TIM3) &&
+			(htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2)) {
+		/* ISR only records the fault. LED task owns the stop/restart sequence. */
+		led_dma_error = 1u;
+		led_dma_active = 1u;
+	}
 }
 
 void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)

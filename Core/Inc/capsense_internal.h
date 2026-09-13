@@ -82,6 +82,17 @@
 
 #define CAPSENSE_UART_STREAM_BUFFER_SIZE 512u
 
+/* 0: conservative auto detection; 1: checksum layout; 2: legacy layout.
+ * A board-specific build can select a known protocol when its idle frames are
+ * byte-for-byte valid in both layouts. Never infer a layout from a checksum
+ * collision alone. */
+#ifndef CAPSENSE_UART_PROTOCOL_HINT
+#define CAPSENSE_UART_PROTOCOL_HINT 0u
+#endif
+#if CAPSENSE_UART_PROTOCOL_HINT > 2
+#error "CAPSENSE_UART_PROTOCOL_HINT must be 0, 1 or 2"
+#endif
+
 #define CAPSENSE_LINK_STALE_RELEASE_MS 400u
 
 typedef enum {

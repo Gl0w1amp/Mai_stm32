@@ -7,7 +7,7 @@ enum {
   Sync = 0xE0,
   Marker = 0xD0,
 
-  // ResetCommand = 0x10,
+  ResetCommand = 0x10,
   // SetTimeout = 0x11,
   SetLedGs8Bit = 0x31,
   SetLedGs8BitMulti = 0x32,
