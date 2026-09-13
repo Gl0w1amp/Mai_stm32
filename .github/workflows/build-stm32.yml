@@ -451,7 +451,13 @@ jobs:
           FILES+=("../keys/dev_fw_pub.pem")
         fi
         
+        RELEASE_FLAGS=()
+        if [ "$RELEASE_CHANNEL" != "stable" ]; then
+          RELEASE_FLAGS+=(--prerelease --latest=false)
+        fi
+
         gh release create ${{ github.ref_name }} \
+          "${RELEASE_FLAGS[@]}" \
           --title "Firmware Release ${{ github.ref_name }}" \
           --notes "Automatically built STM32G431 firmware
 
