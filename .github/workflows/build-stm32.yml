@@ -239,7 +239,7 @@ jobs:
         LDFLAGS = -mcpu=cortex-m4 -T../STM32G431CBUX_BOOTLOADER_APP.ld --specs=nosys.specs \
                   -Wl,-Map=$(TARGET).map -Wl,--gc-sections -static --specs=nano.specs \
                   -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb \
-                  -u _printf_float -Wl,--start-group -lc -lm -Wl,--end-group
+                  -Wl,--start-group -lc -lm -Wl,--end-group
         
         # Object files
         COBJS = $(notdir $(ALL_CSRCS:.c=.o))
