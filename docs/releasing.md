@@ -61,17 +61,17 @@ Check in that run:
   `Release/` makefiles are gitignored: for a plain `make` the file must also be in
   `Release/Core/Src/subdir.mk` and `Release/objects.list`.
 - Read the shipped size from the `arm-none-eabi-size` line of the "Build firmware"
-  step, not from the local build. The CI toolchain's output is about 5.7 KB
-  larger than the local ST toolchain's. The application flash region is 94208 B
-  (`text + data` must fit); RAM is 32512 B (`data + bss`). Reference: the local
-  build after the reset-guard round is 65432 B (28776 B free locally). It is
+  step, not from the local build: the CI toolchain (Ubuntu gcc and newlib) and
+  the local ST toolchain produce different sizes. The application flash region
+  is 94208 B (`text + data` must fit); RAM is 32512 B (`data + bss`).
+  Reference, after the reset-guard round (run 35562641892, 2026-09-21): CI
+  text 65536 + data 1532 = 67068 B, 27140 B free; the same commit built locally
+  is 65428 B. v1.6.2-beta.1 shipped at 82832 B with 11376 B free. The image is
   linked without `-u _printf_float`: that option alone cost about 12.7 KB
-  (78568 B with it) because it also pulls in dtoa, assert, fiprintf and abort,
-  and nothing in the image formats a float. `tests/test_build_config.py` keeps
-  the CI Makefile and `.cproject` in agreement on it and fails if a float
-  conversion is ever printed without it (newlib-nano would silently print
-  nothing). CI has not built this state yet: expect roughly 20 KB free there,
-  an estimate until a CI log confirms it.
+  because it also pulls in dtoa, assert, fiprintf and abort, and nothing in the
+  image formats a float. `tests/test_build_config.py` keeps the CI Makefile and
+  `.cproject` in agreement on it and fails if a float conversion is ever
+  printed without it (newlib-nano would silently print nothing).
 
 ## Do not
 
