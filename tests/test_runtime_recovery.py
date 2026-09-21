@@ -88,3 +88,12 @@ class RuntimeRecoveryTests(unittest.TestCase):
 
     def test_uart_led_fragmented_escaped_color_and_ordered_replies(self):
         self.run_case("mai2led", 2)
+
+    def test_uart_led_resyncs_on_sync_inside_truncated_frame(self):
+        self.run_case("mai2led", 3)
+
+    def test_uart_led_protocol_noop_commands_are_acked(self):
+        self.run_case("mai2led", 4)
+
+    def test_uart_led_captured_game_frames_are_accepted(self):
+        self.run_case("mai2led", 5)

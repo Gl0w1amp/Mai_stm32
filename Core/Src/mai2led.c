@@ -10,6 +10,9 @@
 #define LED_RX_QUEUE_LENGTH 4u
 #define LED_TX_QUEUE_LENGTH 8u
 #define LED_STREAM_BUFFER_SIZE 128u
+/* led_command_length() max: payload layout unknown, do not validate.
+ * Never a real Length: the parser rejects anything above sizeof(req.bytes) - 4. */
+#define LED_CMD_LENGTH_ANY 0xFFu
 
 extern UART_HandleTypeDef huart1;
 extern DMA_HandleTypeDef hdma_usart1_rx;
@@ -191,6 +194,16 @@ uint8_t led_packet_check(uint8_t* data, uint8_t len, uint8_t* consumed) {
 
 	/* decode payload */
 	while(raw_pos < len){
+		if(data[raw_pos] == Sync){
+			/* Sync is always escaped inside a frame, so a raw one can only open a
+			 * new frame: the frame being decoded lost its tail (UART error,
+			 * dropped DMA chunk). Decoding through it would eat the head of the
+			 * next valid command to satisfy the stale Length and lose that one
+			 * too. Drop the partial frame (also on the malformed Marker+Sync) and
+			 * restart at this Sync; raw_pos > sync_pos, so the caller advances. */
+			*consumed = raw_pos;
+			return 0;
+		}
 		if((escape == false) && (data[raw_pos] == Marker)){
 			escape = true;
 			raw_pos++;
@@ -238,10 +251,15 @@ uint8_t led_packet_check(uint8_t* data, uint8_t len, uint8_t* consumed) {
 			*consumed = sync_pos;
 			return 0;
 		}
-		req.bytes[req_pos] = data[raw_pos] + 1;
-	}else{
-		req.bytes[req_pos] = data[raw_pos];
+		escape = true;
 	}
+	if(data[raw_pos] == Sync){
+		/* The checksum is escaped like any other byte: a raw Sync here is the
+		 * next frame, not a checksum to compare and consume. */
+		*consumed = raw_pos;
+		return 0;
+	}
+	req.bytes[req_pos] = escape ? (uint8_t)(data[raw_pos] + 1u) : data[raw_pos];
 	raw_pos++;
 	*consumed = raw_pos;
 
@@ -320,28 +338,58 @@ uint8_t LED_RxFramePush(const uint8_t *data, uint16_t len)
     return 1;
 }
 
-static uint8_t led_command_expected_length(uint8_t cmd)
+/* Accepted Length range of a command. Length counts the opcode, so min is at
+ * least 1 for every command; min 0 marks an opcode outside the command set. */
+typedef struct {
+	uint8_t min;
+	uint8_t max;
+} LedCmdLength;
+
+/* Length policy: strict only on evidence. v1.6.1 introduced this check with a
+ * guessed Length 7 for SetLedGs8BitMulti and so answered ParamError to every
+ * multi-button colour command of the real game, which sends 8. A bus capture
+ * of the game (Sucareto/Mai2Touch, Mai2LED-Data.txt; the native mai2led test
+ * replays it) pins 0x10, 0x31, 0x32, 0x33, 0x39, 0x3B, 0x3C, 0x3F, 0x7C, 0xF0,
+ * 0xF1 and 0xF3. The other strict rows are what their handler reads, or 1 for
+ * a command that carries nothing. */
+static LedCmdLength led_command_length(uint8_t cmd)
 {
 	switch (cmd) {
 	case ResetCommand:
 	case SetEnableResponse:
 	case SetDisableResponse:
 	case SetDcUpdate:
-		return 1u;
-	case SetLedGs8Bit: return 5u;
-	case SetLedGs8BitMulti: return 7u;
-	case SetLedGs8BitMultiFade: return 8u;
-	case SetLedFet: return 4u;
-	case SetLedGsUpdate: return 1u;
-	case SetEEPRom: return 3u;
-	case GetEEPRom: return 2u;
+		return (LedCmdLength){1u, 1u};
+	case SetDc:
+		/* Captured with 7: start, end, skip and three values, no speed byte.
+		 * Acknowledged no-op. */
+		return (LedCmdLength){7u, 7u};
+	case SetTimeout:
+	case SetLedDirect:
+	case SetBootMode:
+		/* Acknowledged no-ops the capture never shows; the payload PacketReq
+		 * declares for them (1, 33 and 0 bytes) is as much a guess as that 7
+		 * was. A wrong strict Length would turn a start-up sequence that v1.6.0
+		 * acknowledged into a ParamError, the checksum already guards the
+		 * frame, and nothing here reads the payload. */
+		return (LedCmdLength){1u, LED_CMD_LENGTH_ANY};
+	case SetLedGs8Bit: return (LedCmdLength){5u, 5u};
+	case SetLedGs8BitMulti:
+		/* Captured with 8: start, end, skip, R, G, B and a speed byte that only
+		 * the Fade variant uses. 7 is a host that leaves the unused byte out. */
+		return (LedCmdLength){7u, 8u};
+	case SetLedGs8BitMultiFade: return (LedCmdLength){8u, 8u};
+	case SetLedFet: return (LedCmdLength){4u, 4u};
+	case SetLedGsUpdate: return (LedCmdLength){1u, 1u};
+	case SetEEPRom: return (LedCmdLength){3u, 3u};
+	case GetEEPRom: return (LedCmdLength){2u, 2u};
 	case GetBoardInfo:
 	case GetBoardStatus:
 	case GetFirmSum:
 	case GetProtocolVersion:
-		return 1u;
+		return (LedCmdLength){1u, 1u};
 	default:
-		return 0u;
+		return (LedCmdLength){0u, 0u};
 	}
 }
 
@@ -375,13 +423,15 @@ void LED_Task_Process(const uint8_t *data, uint16_t len){
 			continue;
 		}
 		{
-			uint8_t expected_len = led_command_expected_length(cmd);
-			if (expected_len == 0u) {
+			LedCmdLength length = led_command_length(cmd);
+			if (length.min == 0u) {
 				res_init(0u, AckStatus_Ok, AckReport_CommandUnknown);
 				(void)led_packet_write();
 				continue;
 			}
-			if (req.length != expected_len) {
+			/* min >= 1 also rejects Length 0 for an unvalidated payload: there
+			 * "cmd" is really the checksum byte, not an opcode. */
+			if ((req.length < length.min) || (req.length > length.max)) {
 				res_init(0u, AckStatus_Ok, AckReport_ParamError);
 				(void)led_packet_write();
 				continue;
@@ -389,12 +439,18 @@ void LED_Task_Process(const uint8_t *data, uint16_t len){
 		}
 		switch(cmd){
 		case ResetCommand:
+		case SetTimeout:
+		case SetDcUpdate:
+		case SetDc:
 		case SetEnableResponse:
 		case SetDisableResponse:
-		case SetDcUpdate:
+		case SetLedDirect:
+		case SetBootMode:
 			/* Preserve pre-1.6.1 initialization compatibility. These commands
 			 * have historically been acknowledged no-ops on this controller;
-			 * they do not reset the MCU or change response/Dot Correction state. */
+			 * they do not reset the MCU or change response/Dot Correction state,
+			 * arm a host timeout, write LEDs or - above all - enter a bootloader.
+			 * The reply carries no payload, which is what v1.6.0 sent for them. */
 			res_init(0u, AckStatus_Ok, AckReport_Ok);
 			break;
 		case SetLedGs8Bit:
@@ -408,6 +464,7 @@ void LED_Task_Process(const uint8_t *data, uint16_t len){
 			break;
 		case SetLedGs8BitMulti:
 		{
+			/* Never read req.speed here: with Length 7 it holds the checksum. */
 			uint8_t count = resolve_multi_len(req.start, req.end);
 			if ((req.start >= BUTTON_LED_COUNT) && (count == 0u)) {
 				res_init(0,AckStatus_Ok,AckReport_ParamError);

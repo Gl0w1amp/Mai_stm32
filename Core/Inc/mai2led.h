@@ -8,7 +8,7 @@ enum {
   Marker = 0xD0,
 
   ResetCommand = 0x10,
-  // SetTimeout = 0x11,
+  SetTimeout = 0x11,
   SetLedGs8Bit = 0x31,
   SetLedGs8BitMulti = 0x32,
   SetLedGs8BitMultiFade = 0x33,
@@ -20,12 +20,12 @@ enum {
   GetEEPRom = 0x7C,
   SetEnableResponse = 0x7D,
   SetDisableResponse = 0x7E,
-  // SetLedDirect = 0x82,
+  SetLedDirect = 0x82,
   GetBoardInfo = 0xF0,
   GetBoardStatus = 0xF1,
   GetFirmSum = 0xF2,
   GetProtocolVersion = 0xF3,
-  // SetBootMode = 0xFD,
+  SetBootMode = 0xFD,
 
   AckStatus_Ok = 0x01,
   AckStatus_SumError = 0x02,
@@ -63,7 +63,7 @@ typedef union {
         uint8_t end;  //length
         uint8_t skip;
         uint8_t Multi_color[3];
-        uint8_t speed;  // SetDc no exist
+        uint8_t speed;  // Multi: sent but unused (may be omitted), SetDc: no exist
       };
       struct {  // SetLedFet
         uint8_t BodyLed;
