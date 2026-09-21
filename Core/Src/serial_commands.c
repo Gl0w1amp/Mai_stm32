@@ -34,8 +34,6 @@
 #define DELAY_SETTING_COUNT 2u
 #define DELAY_SETTING_MAX 9u
 #define HEART_BEAT_HOLD_MS 300u
-#define DEBUG_EXIT_RESET_DELAY_MS 500u
-#define DEBUG_EXIT_USB_DISCONNECT_HOLD_MS 500u
 
 typedef struct {
 	const uint8_t *data;
@@ -50,10 +48,7 @@ typedef struct {
 	serial_command_handler_fn handler;
 } serial_command_entry_t;
 
-extern USBD_HandleTypeDef hUsbDevice;
 extern const char VERSION[];
-extern volatile uint8_t debug_exit_reset_pending;
-extern volatile uint32_t debug_exit_reset_deadline_ms;
 extern osThreadId CommandTaskHandle;
 extern volatile uint8_t benchmark_event_pending;
 extern volatile uint32_t benchmark_event_due_ms;
@@ -100,18 +95,6 @@ uint8_t heart_beat_active(void)
 uint8_t controller_role_normalize(uint8_t role)
 {
 	return (role == 2u) ? 2u : 1u;
-}
-
-void debug_exit_reset_now(void)
-{
-	debug_exit_reset_pending = 0u;
-	/* Keep USB offline long enough for Windows CDC to retire the current
-	 * devnode before the MCU comes back and re-enumerates.
-	 */
-	(void) USBD_Stop(&hUsbDevice);
-	(void) USBD_DeInit(&hUsbDevice);
-	osDelay(DEBUG_EXIT_USB_DISCONNECT_HOLD_MS);
-	NVIC_SystemReset();
 }
 
 void command_notify_ready_from_isr(void)
@@ -706,7 +689,6 @@ static void handle_serial_cmd_exit_debug_mode(const serial_command_context_t *ct
 	/* Leaving debug mode should return the device to normal operation
 	 * without forcing a USB disconnect/re-enumeration cycle.
 	 */
-	debug_exit_reset_pending = 0u;
 	debug_flag = 0u;
 	debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
 	mai2_hid_raw_debug_reset();

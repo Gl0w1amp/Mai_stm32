@@ -18,7 +18,6 @@ void serial_commands_process_legacy_ascii(const uint8_t *rx_buffer,
 void heart_beat_refresh(void);
 uint8_t heart_beat_active(void);
 uint8_t controller_role_normalize(uint8_t role);
-void debug_exit_reset_now(void);
 void command_notify_ready_from_isr(void);
 
 #endif /* INC_SERIAL_COMMANDS_H_ */

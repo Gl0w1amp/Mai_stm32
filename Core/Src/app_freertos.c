@@ -92,8 +92,6 @@ uint8_t current_touch_status[34];
 uint8_t current_button_status[2];
 volatile uint8_t debug_flag = 0;
 volatile uint8_t debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
-volatile uint8_t debug_exit_reset_pending = 0u;
-volatile uint32_t debug_exit_reset_deadline_ms = 0u;
 /* USER CODE END Variables */
 osThreadId TouchTaskHandle;
 osThreadId ButtonTaskHandle;
@@ -308,10 +306,6 @@ void Command_Task(void const * argument)
 		} else {
 			serial_commands_process_legacy_ascii(rx_frame.data, rx_frame.len);
 		}
-	}
-	if ((debug_exit_reset_pending != 0u) &&
-			((int32_t)(HAL_GetTick() - debug_exit_reset_deadline_ms) >= 0)) {
-		debug_exit_reset_now();
 	}
   }
   /* USER CODE END Command_Task */
