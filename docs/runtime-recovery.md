@@ -569,6 +569,8 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_led_state_timeout.py` | 11 | Complete `led_state.c` with a fake tick and mutex: host timeout re-armed by `LED_CONFIG` below and above 2^31 ms and across the wrap (8); source checks of the locking contract and the re-arm branch (3) |
 | `test_reset_guard.py` | 27 | Complete `reset_guard.c` against fake RCC/IWDG/DBGMCU across simulated boots (18; the `test_real_chain_*` cases boot with `RCC->CSR` == 0 every time, as behind the bootloader); static wiring of every dead end, task loop and intentional reset (9) |
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
+| `test_cdc_live_stream.py` | 12 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
+| `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
 | `test_build_config.py` | 2 | CI Makefile and `.cproject` agree on float `printf` support; no float conversion is printed without it |
 | `test_verify_firmware.py` | 6 | `scripts/verify_firmware.py` |
