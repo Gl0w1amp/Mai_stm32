@@ -465,8 +465,9 @@ static void usb_reporter_cdc_service_endpoint(void)
 
 	/* Arm before submitting. A fast DataIn interrupt can complete after the
 	 * class marks TxState BUSY but before CDC_Transmit returns. Post-submit
-	 * arming would overwrite the callback's ready notification and permanently
-	 * strand the STAT stream. */
+	 * arming would overwrite the callback's ready notification and freeze the
+	 * STAT stream until the in-flight watchdog gives up: a 50 ms hole in the
+	 * touch stream each time (what v1.4.0..v1.6.0 did). */
 	now = HAL_GetTick();
 	cdc_in_ready = 0u;
 	cdc_in_watchdog_armed = 1u;

@@ -258,8 +258,19 @@ relies on the host escaping every `0xE0` inside a frame, as the protocol require
 
 Each IN path (CDC, Custom HID, Vendor HID, Keyboard HID, Touch HID) has a ready
 gate that the DataIn completion ISR raises, and a watchdog in `UsbTx_Task` that
-aborts a transfer still pending after 50 ms (endpoint flush plus class-state
-reset) so a lost completion cannot strand the endpoint.
+aborts a transfer still pending after 50 ms so a lost completion cannot strand
+the endpoint. The abort resets the class state and re-arms the gate in software
+only: on the STM32G4 USB FS device `USBD_LL_FlushEP()` ends in
+`USB_FlushTxFifo()`, which is an empty function, so the endpoint itself is not
+flushed and a resubmit rewrites the buffer of an endpoint that may still be
+valid. No torn packet has been observed; it is listed for the hardware
+checklist.
+
+Up to v1.6.0 the CDC gate was armed after the submit. A completion that beat
+that write left the gate closed until this watchdog gave up, a 50 ms hole in
+the touch `STAT` stream each time, not a permanent stall. The Touch HID gate had
+the same bug but no watchdog before v1.6.1, so there one hit stopped touch until
+a replug.
 
 Two defects are fixed:
 
