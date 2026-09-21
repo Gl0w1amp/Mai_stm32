@@ -68,6 +68,8 @@ int main(int argc,char **argv) {
         n=encode(p,0xF0,NULL,0);n+=encode(p+n,0xF1,NULL,0);LED_Task_Process(p,n);
         finish();finish();
         CHECK(response_count==3 && responses[1][5]==0xF0 && responses[2][5]==0xF1);
+    } else {
+        fprintf(stderr,"unknown case %d\n",test); return 2;
     }
     return 0;
 }

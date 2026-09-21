@@ -68,6 +68,8 @@ int main(int argc,char **argv) {
     } else if(test==5) {
         legacy(p); feed(p); feed(p);
         CHECK(capsense_protocol_version==2 && capsense_rx_touch.channel_raw[0]==0xB000);
+    } else {
+        fprintf(stderr,"unknown case %d\n",test); return 2;
     }
     return 0;
 }

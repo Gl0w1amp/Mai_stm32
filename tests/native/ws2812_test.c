@@ -80,6 +80,8 @@ int main(int argc,char **argv) {
         LED_refresh(); LED_ServiceRefresh(); CHECK(starts==2 && stops==0);
         fast_complete=0; LED_refresh(); LED_ServiceRefresh(); CHECK(starts==3);
         tick=5; LED_ServiceRefresh(); CHECK(starts==4 && stops==1);
+    } else {
+        fprintf(stderr,"unknown case %d\n",test); return 2;
     }
     return 0;
 }
