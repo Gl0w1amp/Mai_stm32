@@ -23,6 +23,10 @@ typedef struct{
 	uint8_t protocol_version;
 	uint8_t legacy_payload_offset;
 	uint8_t rx_failure_streak;
+	/* Frames valid in both layouts that auto detection consumed unpublished.
+	 * Appended last so no existing field moves; the CDC stats frame is built
+	 * field by field and does not carry it. */
+	uint32_t ambiguous_frame_count;
 } capsense_uart_stats_t;
 
 uint8_t capsense_take_latest_snapshot(void);

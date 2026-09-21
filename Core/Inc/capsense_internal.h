@@ -93,6 +93,35 @@
 #error "CAPSENSE_UART_PROTOCOL_HINT must be 0, 1 or 2"
 #endif
 
+/* Auto-detection tie-break for frames that are valid in BOTH layouts. They are
+ * consumed unpublished, but a checksum sensor whose channel-0 low byte is stuck
+ * at 0 (dead channel) emits nothing else and would stay offline forever.
+ * A legacy frame carries no checksum: its byte 69 is sensor payload, so equalling
+ * the 8-bit sum of the other 69 bytes is a ~1/256 coincidence per frame (~2/256
+ * allowing the rolling form). For INDEPENDENT frames this many consecutive
+ * collisions in one checksum form leave a legacy stream at most (2/256)^8 = 2^-56.
+ * Idle frames are not independent, so the run only counts what a near-static
+ * legacy stream cannot produce:
+ * - Identical repeats are not evidence: a static legacy idle frame that happens
+ *   to collide never gets past 1, however long it repeats.
+ * - Neither is a return to the value before the last one. The last channel (its
+ *   high byte is byte 69 in the offset-2 layout) dithering 1 LSB across a byte
+ *   boundary (0xB000 <-> 0xAFFF) moves byte 69 and the sum together: both states
+ *   collide in the plain form, every frame brings a "new" sum, and counting that
+ *   alone locked a legacy sensor as checksum after 8 frames (touch case 9). One
+ *   dithering channel reaches only those two colliding states, so a frame
+ *   advances the run only if its sum differs from BOTH of the last two distinct
+ *   sums.
+ * - In the rolling form the sum equals the CHANGE of byte 69, so the same carry
+ *   offers three sums (0, 0xFF, 1) and, with a second channel dithering in step,
+ *   always a third distinct one. Byte 69 itself still has only its two values,
+ *   so it must differ from both of its last two distinct values as well (in the
+ *   plain form that is the same condition: sum == byte 69). A third value means
+ *   the last channel moved > 256 counts, i.e. a touch and independent frames.
+ * - A frame that shares no checksum form with the run restarts it (a legacy
+ *   stream whose byte 69 holds still can only alternate plain/rolling). */
+#define CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES 8u
+
 #define CAPSENSE_LINK_STALE_RELEASE_MS 400u
 
 typedef enum {
@@ -133,6 +162,11 @@ extern uint8_t capsense_legacy_payload_offset;
 
 extern volatile uint8_t capsense_protocol1_confirm_count;
 extern volatile uint8_t capsense_protocol2_confirm_count;
+extern volatile uint8_t capsense_ambiguous_streak;
+extern uint8_t capsense_ambiguous_last_sum;
+extern uint8_t capsense_ambiguous_prev_sum;
+extern uint8_t capsense_ambiguous_prev_byte69;
+extern uint8_t capsense_ambiguous_forms;
 
 extern volatile uint32_t capsense_frame_counter;
 

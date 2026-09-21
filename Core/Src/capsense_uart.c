@@ -191,6 +191,75 @@ void capsense_uart_stream_reset(void)
 	capsense_uart_stream_tail = 0;
 }
 
+#if CAPSENSE_UART_PROTOCOL_HINT == 0
+#define CAPSENSE_CHECKSUM_FORM_PLAIN 0x01u
+#define CAPSENSE_CHECKSUM_FORM_ROLLING 0x02u
+
+/* Tie-break for a frame that is valid in both layouts; the argument is next to
+ * CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES. Runs in the UART4 RX ISR. */
+static uint8_t capsense_resolve_ambiguous_frame(const uint8_t *frame, uint8_t sum,
+		uint8_t forms)
+{
+	uint8_t streak = capsense_ambiguous_streak;
+
+	if ((streak == 0u) || ((capsense_ambiguous_forms & forms) == 0u)) {
+		/* A checksum sensor keeps one form for its whole life. A legacy stream
+		 * whose byte 69 holds still can only keep colliding with a new sum by
+		 * flipping between the plain form (sum == byte 69) and the rolling form
+		 * (sum == 0), e.g. one channel toggling between two values. Restart on a
+		 * flip so such a stream never gets past 2. */
+		capsense_ambiguous_forms = forms;
+		/* Nothing older yet: the second frame only has to differ from this one. */
+		capsense_ambiguous_prev_sum = sum;
+		capsense_ambiguous_prev_byte69 = frame[69];
+		streak = 1u;
+	} else {
+		/* Within a run capsense_checksum_last is byte 69 of the previous frame. */
+		uint8_t byte69_moved = (uint8_t)(frame[69] != capsense_checksum_last);
+
+		capsense_ambiguous_forms &= forms;
+		/* An identical repeat is not independent evidence: it neither counts
+		 * nor ends the run. Nor is a return to the value before the last one: a
+		 * legacy stream whose last channel dithers 1 LSB across a byte boundary
+		 * (0xB000 <-> 0xAFFF) moves byte 69 and the sum together, so BOTH states
+		 * collide in the plain form and alternate for ever. In the rolling form
+		 * the same carry yields sums 0, 0xFF and 1 (the byte 69 differences), a
+		 * third distinct sum every time, yet byte 69 only has its two values.
+		 * Count a frame only if its sum AND its byte 69 each differ from their
+		 * last two distinct values; such streams never get past 2. */
+		if ((sum != capsense_ambiguous_last_sum) &&
+				(sum != capsense_ambiguous_prev_sum) &&
+				(byte69_moved != 0u) &&
+				(frame[69] != capsense_ambiguous_prev_byte69)) {
+			streak++;
+		}
+		if (sum != capsense_ambiguous_last_sum) {
+			capsense_ambiguous_prev_sum = capsense_ambiguous_last_sum;
+		}
+		if (byte69_moved != 0u) {
+			capsense_ambiguous_prev_byte69 = capsense_checksum_last;
+		}
+	}
+	capsense_ambiguous_last_sum = sum;
+	/* Keep tracking rolling checksum continuity while undecided. */
+	capsense_checksum_last = frame[69];
+	capsense_protocol1_confirm_count = 0u;
+	capsense_protocol2_confirm_count = 0u;
+
+	if (streak < CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES) {
+		capsense_ambiguous_streak = streak;
+		capsense_uart_stats.ambiguous_frame_count++;
+		return 2u;
+	}
+
+	/* Same bookkeeping as capsense_data_proc() on a locked link, including its
+	 * plain-before-rolling precedence, so the next frame is accepted normally. */
+	capsense_ambiguous_streak = 0u;
+	return capsense_accept_packet(frame, 1u,
+			(uint8_t)((forms & CAPSENSE_CHECKSUM_FORM_PLAIN) == 0u));
+}
+#endif
+
 /* Return 2 for a framed but ambiguous packet: consume it without publishing
  * misaligned sensor values or treating a healthy idle stream as UART errors. */
 static uint8_t capsense_process_frame(uint8_t *frame)
@@ -204,20 +273,34 @@ static uint8_t capsense_process_frame(uint8_t *frame)
 	return (uint8_t)capsense_data_proc_legacy(frame);
 #else
 	uint8_t sum = serial_checksum_sum(frame, 69u);
-	uint8_t checksum_ok = (uint8_t)((sum == frame[69]) ||
-			((uint8_t)(capsense_checksum_last + sum) == frame[69]));
+	uint8_t forms = 0u;
 	uint8_t legacy_offset = (frame[1] == 0u) ?
 			capsense_detect_legacy_payload_offset(frame) : 0u;
 
-	if ((checksum_ok != 0u) && (legacy_offset != 0u)) {
-		/* Repeating an identical collision is not independent evidence. Keep
-		 * tracking rolling checksum continuity, but do not lock either protocol
-		 * or publish either payload until an unambiguous frame arrives. */
-		capsense_checksum_last = frame[69];
-		capsense_protocol1_confirm_count = 0u;
-		capsense_protocol2_confirm_count = 0u;
-		return 2u;
+	if (sum == frame[69]) {
+		forms |= CAPSENSE_CHECKSUM_FORM_PLAIN;
 	}
+	if ((uint8_t)(capsense_checksum_last + sum) == frame[69]) {
+		forms |= CAPSENSE_CHECKSUM_FORM_ROLLING;
+	}
+
+	if ((forms != 0u) && (legacy_offset != 0u)) {
+		/* Do not lock either protocol or publish either payload on a collision
+		 * alone; only a run of changing collisions resolves it. */
+		return capsense_resolve_ambiguous_frame(frame, sum, forms);
+	}
+	/* Any unambiguous outcome, accept or parse failure, ends the run: the
+	 * tie-break only speaks for a stream that offers nothing else. */
+	capsense_ambiguous_streak = 0u;
+	/* Known limit: a ROLLING checksum sensor whose frames are also legacy-
+	 * plausible fails both forms as soon as the accumulator misses one frame
+	 * while undecided (mid-stream join, or a single corrupted or dropped frame)
+	 * and locks legacy after two such frames: misaligned output, no checksum
+	 * left to fail, no self-recovery. Adopting byte 69 as the accumulator on the
+	 * legacy accept below would cure that, but byte 69 of a legacy frame is
+	 * payload: a legacy idle frame whose sum is 0 then "continues" a rolling sum
+	 * that added nothing, enters the tie-break and no longer locks legacy within
+	 * its two frames (touch case 13). Deliberately left as it is. */
 	return (uint8_t)(capsense_data_proc(frame) || capsense_data_proc_legacy(frame));
 #endif
 }
@@ -427,9 +510,22 @@ uint8_t capsense_take_latest_snapshot(void)
 
 	primask = critical_section_enter();
 	if (capsense_data_ready) {
-		memcpy(&Touch, &capsense_rx_touch, sizeof(Touch));
+#if CAPSENSE_UART_PROTOCOL_HINT == 0
+		/* Until auto detection locks, a frame is only provisionally parsed: a
+		 * checksum-failed frame starting 00 00 is taken once as legacy, i.e.
+		 * misaligned for a checksum sensor. Handing that to capsense_check()
+		 * seeds the zero baselines from garbage, and the rise-gated baselines
+		 * then hold zones touched until a link reset. Drop it here, under the
+		 * same lock as the ISR's lock decision; the frame that locks the protocol
+		 * is published as usual. Known-protocol builds parse one layout only, so
+		 * their first frame is already aligned and stays published. */
+		if (capsense_protocol_version != 0u)
+#endif
+		{
+			memcpy(&Touch, &capsense_rx_touch, sizeof(Touch));
+			snapshot_ready = 1;
+		}
 		capsense_data_ready = 0;
-		snapshot_ready = 1;
 	}
 	critical_section_exit(primask);
 

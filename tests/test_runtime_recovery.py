@@ -4,6 +4,8 @@ The touch fixture isolates framing/acquisition from the sensor/RTOS tasks. LED
 fixtures compile the complete driver/parser modules. FW_TEST_REV can select a
 Git revision to verify that these behavioral regressions fail before the fix.
 """
+import os
+import re
 import unittest
 
 from native_harness import NativeBuilder, function, no_includes, source
@@ -15,8 +17,21 @@ def touch_module():
         function(touch, signature) for signature in (
             "static bool capsense_data_proc(uint8_t *uart_dma_buffer){",
             "static bool capsense_data_proc_legacy(uint8_t *uart_dma_buffer){",
+            # The task-side hand-over lives after the split marker.
+            "uint8_t capsense_take_latest_snapshot(void)",
         )
     )
+
+
+def touch_defines():
+    """Test the tie-break threshold the firmware is built with, not a copy."""
+    name = "CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES"
+    match = re.search(rf"^#define\s+{name}\s+(\w+)\s*$", source("Core/Inc/capsense_internal.h"), re.MULTILINE)
+    if match:
+        return (f"{name}={match.group(1)}",)
+    if os.environ.get("FW_TEST_REV"):
+        return ()  # revision predates the constant: the fixture falls back
+    raise RuntimeError(f"{name} not found in Core/Inc/capsense_internal.h")
 
 
 def ws2812_module():
@@ -33,6 +48,7 @@ def mai2led_module():
 
 
 MODULES = {"touch": touch_module, "ws2812": ws2812_module, "mai2led": mai2led_module}
+DEFINES = {"touch": touch_defines}
 
 
 class RuntimeRecoveryTests(unittest.TestCase):
@@ -43,7 +59,7 @@ class RuntimeRecoveryTests(unittest.TestCase):
 
     def run_case(self, module, case, hint=0):
         exe = self.builder.build(module + str(hint), module + "_test.c", MODULES[module](),
-                                 defines=(f"CAPSENSE_UART_PROTOCOL_HINT={hint}",))
+                                 defines=(f"CAPSENSE_UART_PROTOCOL_HINT={hint}",) + DEFINES.get(module, tuple)())
         proc = self.builder.run(exe, case)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
@@ -64,6 +80,36 @@ class RuntimeRecoveryTests(unittest.TestCase):
 
     def test_known_legacy_board_accepts_ambiguous_idle(self):
         self.run_case("touch", 5, hint=2)
+
+    def test_changing_ambiguous_checksum_frames_lock_checksum(self):
+        self.run_case("touch", 6)
+
+    def test_static_ambiguous_frames_never_lock(self):
+        self.run_case("touch", 7)
+
+    def test_ambiguous_frames_are_counted(self):
+        self.run_case("touch", 8)
+
+    def test_two_state_carry_stream_never_locks_checksum(self):
+        self.run_case("touch", 9)
+
+    def test_undecided_frames_never_reach_the_task(self):
+        self.run_case("touch", 10)
+
+    def test_first_snapshot_is_delivered_at_lock(self):
+        self.run_case("touch", 11)
+
+    def test_known_checksum_board_publishes_first_frame(self):
+        self.run_case("touch", 12, hint=1)
+
+    def test_known_legacy_board_publishes_first_frame(self):
+        self.run_case("touch", 12, hint=2)
+
+    def test_zero_sum_legacy_stream_locks_legacy_not_rolling_checksum(self):
+        self.run_case("touch", 13)
+
+    def test_two_content_rolling_stream_never_locks_checksum(self):
+        self.run_case("touch", 14)
 
     def test_lost_led_completion_recovers_latest_color(self):
         self.run_case("ws2812", 0)

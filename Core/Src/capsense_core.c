@@ -39,6 +39,11 @@ uint8_t capsense_checksum_last = 0;
 uint8_t capsense_legacy_payload_offset = 0;
 volatile uint8_t capsense_protocol1_confirm_count = 0;  /* ISR-written, task-reset */
 volatile uint8_t capsense_protocol2_confirm_count = 0;  /* ISR-written, task-reset */
+volatile uint8_t capsense_ambiguous_streak = 0;  /* ISR-written, task-reset */
+uint8_t capsense_ambiguous_last_sum = 0;
+uint8_t capsense_ambiguous_prev_sum = 0;  /* distinct sum before last_sum */
+uint8_t capsense_ambiguous_prev_byte69 = 0;  /* distinct byte 69 before the last */
+uint8_t capsense_ambiguous_forms = 0;
 volatile uint32_t capsense_frame_counter = 0;
 capsense_uart_stats_t capsense_uart_stats = {0};
 capsense_debug_stats_t capsense_debug_stats = {0};
@@ -431,6 +436,13 @@ static void capsense_reset_runtime_state(void)
 	capsense_legacy_payload_offset = 0;
 	capsense_protocol1_confirm_count = 0;
 	capsense_protocol2_confirm_count = 0;
+	/* Evidence gathered from the previous link must not count towards locking
+	 * the freshly reset sensor. */
+	capsense_ambiguous_streak = 0;
+	capsense_ambiguous_last_sum = 0;
+	capsense_ambiguous_prev_sum = 0;
+	capsense_ambiguous_prev_byte69 = 0;
+	capsense_ambiguous_forms = 0;
 	capsense_data_ready = 0;
 	capsense_uart_stats.protocol_version = 0;
 	capsense_uart_stats.legacy_payload_offset = 0;
