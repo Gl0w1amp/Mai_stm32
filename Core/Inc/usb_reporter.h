@@ -42,6 +42,24 @@ typedef struct {
 	uint8_t reserved;
 } usb_touch_hid_stats_t;
 
+/* Successful in-flight watchdog aborts per IN endpoint. Non-zero means a DataIn
+ * completion was lost and the reporter had to flush the endpoint to un-wedge
+ * it. Diagnostic only. Carried on the wire by the GET_RECOVERY_STATS (0x2C)
+ * reply alone, in this field order; deliberately not part of any frozen frame
+ * (the 0x19 / 0x29 stats replies keep their layout).
+ * 0x2C has no reset form, but two legacy stats resets each clear one counter:
+ * 0x19 01 (usb_reporter_cdc_stats_reset) zeroes cdc_abort_count and 0x29 01
+ * (usb_reporter_touch_hid_stats_reset) zeroes touch_abort_count. The custom,
+ * vendor and keyboard counters are only cleared by usb_reporter_reset(), i.e.
+ * at boot. */
+typedef struct {
+	uint32_t cdc_abort_count;
+	uint32_t custom_abort_count;
+	uint32_t vendor_abort_count;
+	uint32_t keyboard_abort_count;
+	uint32_t touch_abort_count;
+} usb_reporter_watchdog_stats_t;
+
 uint8_t usb_reporter_init(void);
 void usb_reporter_reset(void);
 void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
@@ -57,6 +75,7 @@ void usb_reporter_cdc_stats_snapshot(usb_cdc_tx_stats_t *stats_out,
 		uint32_t *high_depth_out, uint32_t *low_depth_out);
 void usb_reporter_touch_hid_stats_reset(void);
 void usb_reporter_touch_hid_stats_snapshot(usb_touch_hid_stats_t *stats_out);
+void usb_reporter_watchdog_stats_get(usb_reporter_watchdog_stats_t *out);
 
 uint8_t usb_reporter_custom_hid_enqueue(const uint8_t *report, uint16_t len);
 uint8_t usb_reporter_vendor_hid_enqueue(const uint8_t *report, uint16_t len);

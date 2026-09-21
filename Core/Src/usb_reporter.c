@@ -8,6 +8,7 @@
 
 #include "FreeRTOS.h"
 #include "capsense_sim.h"
+#include "critical_section.h"
 #include "input_snapshot.h"
 #include "queue.h"
 #include "serial_reports.h"
@@ -95,6 +96,19 @@ typedef struct {
 	uint8_t report_buffer[USB_TOUCH_REPORT_SIZE];
 } usb_reporter_touch_endpoint_t;
 
+/* Software gate of one HID IN endpoint. The UsbTx task lowers `ready` right
+ * before a submit; the DataIn completion ISR raises it again. `armed` and
+ * `start_tick` drive the in-flight watchdog. `armed` is a flag of its own
+ * because HAL tick 0 (boot, 32-bit wrap) is a valid submission time and must
+ * not double as the "idle" marker. The ISR rewrites all three at any instant,
+ * so the task may only judge them through one masked snapshot - see
+ * usb_in_gate_watchdog_expired(). */
+typedef struct {
+	volatile uint8_t ready;
+	volatile uint8_t armed;
+	volatile uint32_t start_tick;
+} usb_in_gate_t;
+
 extern USBD_HandleTypeDef hUsbDevice;
 extern uint8_t keyboard_sheet[14];
 
@@ -113,23 +127,87 @@ static usb_reporter_touch_endpoint_t touch_ep = {0};
 static uint8_t last_keyboard_report[USB_REPORTER_KEYBOARD_REPORT_SIZE] = {0};
 static uint8_t last_keyboard_report_valid = 0u;
 static volatile uint8_t cdc_in_ready = 1u;
-static volatile uint8_t custom_hid_in_ready = 1u;
-static volatile uint8_t vendor_hid_in_ready = 1u;
-static volatile uint8_t keyboard_hid_in_ready = 1u;
-static volatile uint8_t touch_hid_in_ready = 1u;
 /* Separate the CDC watchdog state from the timestamp because HAL tick 0 is a
  * valid submission time. The watchdog also covers a class-level TxState BUSY
  * that was not accompanied by a reporter-owned in-flight marker. */
 static volatile uint8_t cdc_in_watchdog_armed = 0u;
 static volatile uint32_t cdc_in_flight_start_tick = 0u;
 static uint32_t cdc_live_last_enqueue_tick = 0u;
-/* Tick at which the current in-flight HID IN transfer was submitted (0 = idle).
- * Drives the per-endpoint in-flight watchdog that recovers a stranded gate. */
-static volatile uint32_t custom_in_flight_start_tick = 0u;
-static volatile uint32_t vendor_in_flight_start_tick = 0u;
-static volatile uint32_t keyboard_in_flight_start_tick = 0u;
-static volatile uint32_t touch_in_flight_start_tick = 0u;
+static usb_in_gate_t custom_hid_gate = {1u, 0u, 0u};
+static usb_in_gate_t vendor_hid_gate = {1u, 0u, 0u};
+static usb_in_gate_t keyboard_hid_gate = {1u, 0u, 0u};
+static usb_in_gate_t touch_hid_gate = {1u, 0u, 0u};
+/* Successful in-flight watchdog aborts. Incremented by the UsbTx task only. The
+ * host's stats-reset commands zero their endpoint's counter from another task;
+ * a reset racing an increment can at worst be lost, like the stats beside it. */
+static usb_reporter_watchdog_stats_t watchdog_stats = {0};
 static volatile uint8_t usb_bus_reset_pending = 0u;
+
+/* Pure expiry decision. It takes plain values so it can only ever see the one
+ * consistent snapshot its caller took, never a second load of ISR-written
+ * state. Unsigned subtraction keeps the elapsed time right across the 32-bit
+ * tick wrap and for a transfer submitted at tick 0. */
+static uint8_t usb_in_flight_expired(uint8_t ready, uint8_t armed,
+		uint32_t start_tick, uint32_t now, uint32_t timeout_ms)
+{
+	if ((ready != 0u) || (armed == 0u)) {
+		return 0u;
+	}
+	return (uint8_t)((uint32_t)(now - start_tick) >= timeout_ms);
+}
+
+/* In-flight watchdog decision for one HID gate. Testing the volatiles one by
+ * one let a DataIn completion land between two loads: ready was seen as 0, the
+ * ISR then zeroed the tick, and the elapsed time was computed against 0 - so a
+ * transfer that had just completed normally was aborted (touch: dropped frame
+ * and a lost part; keyboard: report invalidated and resent). Copy the gate once
+ * with the ISR masked and decide from the copy only.
+ * Residual race, left in on purpose: a completion can still land after the
+ * snapshot and before the abort, but only for a transfer that had already been
+ * pending for the whole timeout, and aborting that one is the intended
+ * recovery. */
+static uint8_t usb_in_gate_watchdog_expired(const usb_in_gate_t *gate,
+		uint32_t now)
+{
+	uint8_t ready;
+	uint8_t armed;
+	uint32_t start_tick;
+	uint32_t primask = critical_section_enter();
+
+	ready = gate->ready;
+	armed = gate->armed;
+	start_tick = gate->start_tick;
+	critical_section_exit(primask);
+
+	return usb_in_flight_expired(ready, armed, start_tick, now,
+			USB_REPORTER_HID_RETRY_GIVEUP_MS);
+}
+
+/* Arm the gate and its watchdog as one step so the completion ISR can never
+ * observe (or overwrite) a half-armed gate; ready=0 with armed=0 would be a
+ * wedge the watchdog cannot see. Must run BEFORE the submit: a very fast DataIn
+ * interrupt may complete before the send function returns, and post-submit
+ * arming would then overwrite the callback's ready=1 and strand the endpoint. */
+static void usb_in_gate_arm(usb_in_gate_t *gate, uint32_t now)
+{
+	uint32_t primask = critical_section_enter();
+
+	gate->ready = 0u;
+	gate->armed = 1u;
+	gate->start_tick = now;
+	critical_section_exit(primask);
+}
+
+/* Return the gate to idle: completion ISR, failed submit, successful abort and
+ * the reset paths. Every one of them must also disarm the watchdog, otherwise
+ * a stale armed flag outlives the transfer it was timing. Task and ISR store
+ * the same values here, so the task side needs no masking. */
+static void usb_in_gate_set_idle(usb_in_gate_t *gate)
+{
+	gate->ready = 1u;
+	gate->armed = 0u;
+	gate->start_tick = 0u;
+}
 
 static uint8_t usb_reporter_cdc_enqueue(QueueHandle_t queue,
 		const uint8_t *buf, uint16_t len)
@@ -263,9 +341,13 @@ static void usb_reporter_cdc_record_giveup(uint32_t now)
 	}
 }
 
-static uint8_t usb_reporter_cdc_recover_in_stall(uint32_t now)
+static uint8_t usb_reporter_cdc_recover_in_stall(uint32_t now,
+		uint32_t start_tick)
 {
-	uint32_t tx_latency_ms = now - cdc_in_flight_start_tick;
+	/* start_tick is the caller's snapshot. Re-reading the volatile here could
+	 * pick up the 0 a racing completion just stored and record a latency of
+	 * roughly the uptime in max_tx_latency_ms. */
+	uint32_t tx_latency_ms = now - start_tick;
 
 	/* CDC_AbortTx serializes the flush with all other USB IN submissions. Do
 	 * not re-arm the software gate when that guard is busy or the flush fails;
@@ -274,6 +356,7 @@ static uint8_t usb_reporter_cdc_recover_in_stall(uint32_t now)
 		return 0u;
 	}
 
+	watchdog_stats.cdc_abort_count++;
 	cdc_stats.tx_giveup_count++;
 	cdc_stats.last_tx_latency_ms = tx_latency_ms;
 	cdc_stats.last_retry_count = cdc_ep.retry_count;
@@ -293,6 +376,10 @@ static uint8_t usb_reporter_cdc_recover_in_stall(uint32_t now)
 static uint8_t usb_reporter_cdc_transport_ready(uint32_t now)
 {
 	uint8_t class_ready;
+	uint8_t in_ready;
+	uint8_t armed;
+	uint32_t start_tick;
+	uint32_t primask;
 
 	/* An unconfigured device is unavailable, not a wedged endpoint. Leave the
 	 * watchdog disarmed until enumeration completes so unplug time is not
@@ -306,7 +393,18 @@ static uint8_t usb_reporter_cdc_transport_ready(uint32_t now)
 
 	class_ready = CDC_TransmitReady(0u);
 
-	if ((cdc_in_ready != 0u) && (class_ready != 0u)) {
+	/* One masked snapshot, same reason as usb_in_gate_watchdog_expired(): the
+	 * completion ISR clears armed and start_tick together, and separate loads
+	 * let it slip in between, pairing a stale "armed" with start_tick 0. That
+	 * reported a normally completed transfer as a stall (bogus tx_giveup_count
+	 * and a flush of an idle endpoint). Decide from the locals only. */
+	primask = critical_section_enter();
+	in_ready = cdc_in_ready;
+	armed = cdc_in_watchdog_armed;
+	start_tick = cdc_in_flight_start_tick;
+	critical_section_exit(primask);
+
+	if ((in_ready != 0u) && (class_ready != 0u)) {
 		/* A completion may have raced with an observed BUSY state. Clear any
 		 * stale orphan-busy timer before the next submission. */
 		cdc_in_watchdog_armed = 0u;
@@ -314,19 +412,23 @@ static uint8_t usb_reporter_cdc_transport_ready(uint32_t now)
 		return 1u;
 	}
 
-	if (cdc_in_watchdog_armed == 0u) {
+	if (armed == 0u) {
 		/* Cover both a reporter-owned transfer and a class TxState that is BUSY
-		 * without a matching software marker. */
+		 * without a matching software marker. Armed is stored first: a
+		 * completion between the two stores then leaves the watchdog disarmed
+		 * (re-armed next pass) instead of armed against start_tick 0. */
 		cdc_in_watchdog_armed = 1u;
 		cdc_in_flight_start_tick = now;
 		return 0u;
 	}
 
-	if ((uint32_t)(now - cdc_in_flight_start_tick) <
-			USB_REPORTER_CDC_RETRY_GIVEUP_MS) {
+	/* The gate is known not-ready here (software marker or class BUSY), so
+	 * only the armed timer decides. */
+	if (usb_in_flight_expired(0u, armed, start_tick, now,
+			USB_REPORTER_CDC_RETRY_GIVEUP_MS) == 0u) {
 		return 0u;
 	}
-	if (usb_reporter_cdc_recover_in_stall(now) == 0u) {
+	if (usb_reporter_cdc_recover_in_stall(now, start_tick) == 0u) {
 		return 0u;
 	}
 
@@ -458,21 +560,18 @@ static void usb_reporter_custom_service_endpoint(void)
 	uint32_t now = HAL_GetTick();
 
 	/* In-flight watchdog: a lost DataIn completion (bus reset / re-enumeration /
-	 * peripheral fault) strands custom_hid_in_ready at 0, and the class BUSY
+	 * peripheral fault) strands custom_hid_gate.ready at 0, and the class BUSY
 	 * state with it, freezing the whole button+touch path permanently. Recover:
 	 * flush the endpoint, reset the class state, re-arm the gate. Mirrors the CDC
 	 * in-flight recovery; this is the endpoint that carries gameplay input. */
-	if ((custom_hid_in_ready == 0u) &&
-			(custom_in_flight_start_tick != 0u) &&
-			((uint32_t)(now - custom_in_flight_start_tick) >=
-			USB_REPORTER_HID_RETRY_GIVEUP_MS)) {
+	if (usb_in_gate_watchdog_expired(&custom_hid_gate, now) != 0u) {
 		/* Re-arm ONLY on a successful abort. If the tx guard is momentarily held
-		 * (abort returns BUSY) the class is still BUSY; keep the tick set so the
-		 * watchdog retries next cycle instead of disarming itself and leaving the
+		 * (abort returns BUSY) the class is still BUSY; keep the watchdog armed
+		 * so it retries next cycle instead of disarming itself and leaving the
 		 * endpoint wedged. */
 		if (mai2_hid_custom_abort() == (uint8_t)USBD_OK) {
-			custom_hid_in_ready = 1u;
-			custom_in_flight_start_tick = 0u;
+			usb_in_gate_set_idle(&custom_hid_gate);
+			watchdog_stats.custom_abort_count++;
 		}
 	}
 
@@ -485,21 +584,20 @@ static void usb_reporter_custom_service_endpoint(void)
 		custom_ep.len = packet.len;
 		memcpy(custom_ep.data, packet.data, packet.len);
 	}
-	if ((custom_hid_in_ready == 0u) || (mai2_hid_custom_ready() == 0u)) {
+	/* A single load of ready is enough for the submit gate: only the ISR raises
+	 * it, so a stale 0 merely costs one service pass. */
+	if ((custom_hid_gate.ready == 0u) || (mai2_hid_custom_ready() == 0u)) {
 		return;
 	}
 
-	/* Arm the software gate before submitting. A very fast DataIn interrupt may
-	 * complete before the send function returns; post-submit arming would then
-	 * overwrite the callback's ready=1 notification and strand the endpoint. */
-	custom_hid_in_ready = 0u;
-	custom_in_flight_start_tick = now;
+	/* Arm the software gate before submitting (see usb_in_gate_arm). */
+	usb_in_gate_arm(&custom_hid_gate, now);
 	status = mai2_hid_custom_send_report(custom_ep.data, custom_ep.len);
 	if (status == (uint8_t)USBD_OK) {
 		memset(&custom_ep, 0, sizeof(custom_ep));
 	} else {
-		custom_hid_in_ready = 1u;
-		custom_in_flight_start_tick = 0u;
+		/* No transfer was accepted, so cancel the pre-armed gate. */
+		usb_in_gate_set_idle(&custom_hid_gate);
 	}
 }
 
@@ -511,14 +609,11 @@ static void usb_reporter_vendor_service_endpoint(void)
 
 	/* In-flight watchdog (see custom endpoint): recover a stranded vendor gate so
 	 * the command-reply channel does not freeze after a lost DataIn completion. */
-	if ((vendor_hid_in_ready == 0u) &&
-			(vendor_in_flight_start_tick != 0u) &&
-			((uint32_t)(now - vendor_in_flight_start_tick) >=
-			USB_REPORTER_HID_RETRY_GIVEUP_MS)) {
+	if (usb_in_gate_watchdog_expired(&vendor_hid_gate, now) != 0u) {
 		/* Re-arm only on a successful abort (see custom endpoint). */
 		if (mai2_hid_vendor_abort() == (uint8_t)USBD_OK) {
-			vendor_hid_in_ready = 1u;
-			vendor_in_flight_start_tick = 0u;
+			usb_in_gate_set_idle(&vendor_hid_gate);
+			watchdog_stats.vendor_abort_count++;
 		}
 	}
 
@@ -531,18 +626,16 @@ static void usb_reporter_vendor_service_endpoint(void)
 		vendor_ep.len = packet.len;
 		memcpy(vendor_ep.data, packet.data, packet.len);
 	}
-	if ((vendor_hid_in_ready == 0u) || (mai2_hid_vendor_ready() == 0u)) {
+	if ((vendor_hid_gate.ready == 0u) || (mai2_hid_vendor_ready() == 0u)) {
 		return;
 	}
 
-	vendor_hid_in_ready = 0u;
-	vendor_in_flight_start_tick = now;
+	usb_in_gate_arm(&vendor_hid_gate, now);
 	status = mai2_hid_vendor_send_report(vendor_ep.data, vendor_ep.len);
 	if (status == (uint8_t)USBD_OK) {
 		memset(&vendor_ep, 0, sizeof(vendor_ep));
 	} else {
-		vendor_hid_in_ready = 1u;
-		vendor_in_flight_start_tick = 0u;
+		usb_in_gate_set_idle(&vendor_hid_gate);
 	}
 }
 
@@ -619,18 +712,15 @@ static void usb_reporter_keyboard_service(uint8_t heartbeat_active)
 
 	/* In-flight watchdog (see custom endpoint): recover a stranded keyboard gate
 	 * after a lost DataIn completion. Runs before every early return below. */
-	if ((keyboard_hid_in_ready == 0u) &&
-			(keyboard_in_flight_start_tick != 0u) &&
-			((uint32_t)(now - keyboard_in_flight_start_tick) >=
-			USB_REPORTER_HID_RETRY_GIVEUP_MS)) {
+	if (usb_in_gate_watchdog_expired(&keyboard_hid_gate, now) != 0u) {
 		/* Re-arm only after a successful abort (see custom endpoint). If the tx
-		 * guard is held we issue no abort and leave the tick set to retry. */
+		 * guard is held we issue no abort and leave the watchdog armed to retry. */
 		if (UsbTxGuard_Take(0u) != 0u) {
 			uint8_t abort_status = USBD_HID_Keyboard_AbortIn(&hUsbDevice);
 			UsbTxGuard_Give();
 			if (abort_status == (uint8_t)USBD_OK) {
-				keyboard_hid_in_ready = 1u;
-				keyboard_in_flight_start_tick = 0u;
+				usb_in_gate_set_idle(&keyboard_hid_gate);
+				watchdog_stats.keyboard_abort_count++;
 				last_keyboard_report_valid = 0u;
 			}
 		}
@@ -639,8 +729,7 @@ static void usb_reporter_keyboard_service(uint8_t heartbeat_active)
 	if (capsense_sim_is_enabled() != 0u) {
 		memset(last_keyboard_report, 0, sizeof(last_keyboard_report));
 		last_keyboard_report_valid = 0u;
-		keyboard_hid_in_ready = 1u;
-		keyboard_in_flight_start_tick = 0u;
+		usb_in_gate_set_idle(&keyboard_hid_gate);
 		return;
 	}
 
@@ -653,23 +742,21 @@ static void usb_reporter_keyboard_service(uint8_t heartbeat_active)
 			(memcmp(last_keyboard_report, report, sizeof(report)) == 0)) {
 		return;
 	}
-	if ((keyboard_hid_in_ready == 0u) ||
+	if ((keyboard_hid_gate.ready == 0u) ||
 			(USBD_HID_Keyboard_IsReady(&hUsbDevice) == 0u)) {
 		return;
 	}
 	if (UsbTxGuard_Take(0u) == 0u) {
 		return;
 	}
-	keyboard_hid_in_ready = 0u;
-	keyboard_in_flight_start_tick = now;
+	usb_in_gate_arm(&keyboard_hid_gate, now);
 	status = USBD_HID_Keybaord_SendReport(&hUsbDevice, report, sizeof(report));
 	UsbTxGuard_Give();
 	if (status == (uint8_t)USBD_OK) {
 		memcpy(last_keyboard_report, report, sizeof(report));
 		last_keyboard_report_valid = 1u;
 	} else {
-		keyboard_hid_in_ready = 1u;
-		keyboard_in_flight_start_tick = 0u;
+		usb_in_gate_set_idle(&keyboard_hid_gate);
 	}
 }
 
@@ -727,14 +814,13 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 	if (touch_ep.frame_pending == 0u) {
 		return 0u;
 	}
-	if ((touch_hid_in_ready == 0u) || (mai2_hid_touch_ready() == 0u)) {
+	if ((touch_hid_gate.ready == 0u) || (mai2_hid_touch_ready() == 0u)) {
 		touch_hid_stats.not_ready_retry_count++;
 		return 0u;
 	}
 
 	usb_reporter_touch_build_part();
-	touch_hid_in_ready = 0u;
-	touch_in_flight_start_tick = HAL_GetTick();
+	usb_in_gate_arm(&touch_hid_gate, HAL_GetTick());
 	status = mai2_hid_touch_send_report(touch_ep.report_buffer,
 			sizeof(touch_ep.report_buffer));
 	if (status == (uint8_t)USBD_OK) {
@@ -753,8 +839,7 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 		return 1u;
 	}
 
-	touch_hid_in_ready = 1u;
-	touch_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&touch_hid_gate);
 
 	if (status == (uint8_t)USBD_BUSY) {
 		touch_hid_stats.busy_retry_count++;
@@ -771,13 +856,12 @@ static void usb_reporter_touch_service(void)
 {
 	uint32_t now = HAL_GetTick();
 
-	if ((touch_hid_in_ready == 0u) &&
-			(touch_in_flight_start_tick != 0u) &&
-			((uint32_t)(now - touch_in_flight_start_tick) >=
-			USB_REPORTER_HID_RETRY_GIVEUP_MS)) {
+	/* In-flight watchdog (see custom endpoint). Re-arm only on a successful
+	 * abort; a BUSY abort leaves the watchdog armed for the next pass. */
+	if (usb_in_gate_watchdog_expired(&touch_hid_gate, now) != 0u) {
 		if (mai2_hid_touch_abort() == (uint8_t)USBD_OK) {
-			touch_hid_in_ready = 1u;
-			touch_in_flight_start_tick = 0u;
+			usb_in_gate_set_idle(&touch_hid_gate);
+			watchdog_stats.touch_abort_count++;
 			/* part_index advances on submit. A missing completion means the host
 			 * may have an incomplete multipart frame, so discard it and begin a
 			 * fresh frame instead of resuming at the next part. */
@@ -854,6 +938,7 @@ void usb_reporter_reset(void)
 {
 	memset(&cdc_stats, 0, sizeof(cdc_stats));
 	memset(&touch_hid_stats, 0, sizeof(touch_hid_stats));
+	memset(&watchdog_stats, 0, sizeof(watchdog_stats));
 	memset(&cdc_ep, 0, sizeof(cdc_ep));
 	memset(&cdc_live_latest, 0, sizeof(cdc_live_latest));
 	cdc_live_latest_pending = 0u;
@@ -866,14 +951,10 @@ void usb_reporter_reset(void)
 	cdc_in_watchdog_armed = 0u;
 	cdc_in_flight_start_tick = 0u;
 	cdc_live_last_enqueue_tick = 0u;
-	custom_hid_in_ready = 1u;
-	vendor_hid_in_ready = 1u;
-	keyboard_hid_in_ready = 1u;
-	touch_hid_in_ready = 1u;
-	custom_in_flight_start_tick = 0u;
-	vendor_in_flight_start_tick = 0u;
-	keyboard_in_flight_start_tick = 0u;
-	touch_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&custom_hid_gate);
+	usb_in_gate_set_idle(&vendor_hid_gate);
+	usb_in_gate_set_idle(&keyboard_hid_gate);
+	usb_in_gate_set_idle(&touch_hid_gate);
 	usb_bus_reset_pending = 0u;
 	if (cdc_high_queue != NULL) {
 		(void)xQueueReset(cdc_high_queue);
@@ -900,19 +981,15 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 	usb_bus_reset_pending = 0u;
 	taskEXIT_CRITICAL();
 	if (bus_reset != 0u) {
-		uint8_t touch_was_in_flight = (uint8_t)(touch_hid_in_ready == 0u);
+		uint8_t touch_was_in_flight = (uint8_t)(touch_hid_gate.ready == 0u);
 
 		cdc_in_ready = 1u;
 		cdc_in_watchdog_armed = 0u;
-		custom_hid_in_ready = 1u;
-		vendor_hid_in_ready = 1u;
-		keyboard_hid_in_ready = 1u;
-		touch_hid_in_ready = 1u;
 		cdc_in_flight_start_tick = 0u;
-		custom_in_flight_start_tick = 0u;
-		vendor_in_flight_start_tick = 0u;
-		keyboard_in_flight_start_tick = 0u;
-		touch_in_flight_start_tick = 0u;
+		usb_in_gate_set_idle(&custom_hid_gate);
+		usb_in_gate_set_idle(&vendor_hid_gate);
+		usb_in_gate_set_idle(&keyboard_hid_gate);
+		usb_in_gate_set_idle(&touch_hid_gate);
 		last_keyboard_report_valid = 0u;
 		if (touch_ep.frame_pending != 0u) {
 			usb_reporter_touch_drop_pending();
@@ -976,6 +1053,7 @@ uint32_t usb_reporter_cdc_low_spaces_available(void)
 void usb_reporter_cdc_stats_reset(void)
 {
 	memset(&cdc_stats, 0, sizeof(cdc_stats));
+	watchdog_stats.cdc_abort_count = 0u;
 }
 
 void usb_reporter_cdc_stats_snapshot(usb_cdc_tx_stats_t *stats_out,
@@ -1001,6 +1079,7 @@ void usb_reporter_touch_hid_stats_reset(void)
 {
 	memset(&touch_hid_stats, 0, sizeof(touch_hid_stats));
 	touch_ep.dropped_frames = 0u;
+	watchdog_stats.touch_abort_count = 0u;
 }
 
 void usb_reporter_touch_hid_stats_snapshot(usb_touch_hid_stats_t *stats_out)
@@ -1010,7 +1089,16 @@ void usb_reporter_touch_hid_stats_snapshot(usb_touch_hid_stats_t *stats_out)
 		stats_out->dropped_frames = touch_ep.dropped_frames;
 		stats_out->pending = touch_ep.frame_pending;
 		stats_out->part_index = touch_ep.part_index;
-		stats_out->in_ready = touch_hid_in_ready;
+		stats_out->in_ready = touch_hid_gate.ready;
+	}
+}
+
+void usb_reporter_watchdog_stats_get(usb_reporter_watchdog_stats_t *out)
+{
+	/* Each counter is one aligned word incremented by the UsbTx task only, so
+	 * a plain copy from any task is safe; the fields may just be a pass apart. */
+	if (out != NULL) {
+		*out = watchdog_stats;
 	}
 }
 
@@ -1055,26 +1143,22 @@ void usb_reporter_notify_cdc_in_complete(uint8_t cdc_ch)
 
 void usb_reporter_notify_custom_hid_in_complete(void)
 {
-	custom_hid_in_ready = 1u;
-	custom_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&custom_hid_gate);
 }
 
 void usb_reporter_notify_vendor_hid_in_complete(void)
 {
-	vendor_hid_in_ready = 1u;
-	vendor_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&vendor_hid_gate);
 }
 
 void usb_reporter_notify_keyboard_hid_in_complete(void)
 {
-	keyboard_hid_in_ready = 1u;
-	keyboard_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&keyboard_hid_gate);
 }
 
 void usb_reporter_notify_touch_hid_in_complete(void)
 {
-	touch_hid_in_ready = 1u;
-	touch_in_flight_start_tick = 0u;
+	usb_in_gate_set_idle(&touch_hid_gate);
 }
 
 void usb_reporter_notify_bus_reset_from_isr(void)
