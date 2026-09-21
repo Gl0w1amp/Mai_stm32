@@ -35,6 +35,9 @@
 #define DELAY_SETTING_COUNT 2u
 #define DELAY_SETTING_MAX 9u
 #define HEART_BEAT_HOLD_MS 300u
+#define RECOVERY_STATS_LAYOUT_VERSION 1u
+#define RECOVERY_STATS_FLAG_WATCHDOG_RUNNING 0x01u
+#define RECOVERY_STATS_FLAG_SAFE_MODE 0x02u
 
 typedef struct {
 	const uint8_t *data;
@@ -351,6 +354,60 @@ static void handle_serial_cmd_get_capsense_debug_stats(const serial_command_cont
 	sfb_put_u8(&b, stats.last_debug_flag);
 	sfb_put_u8(&b, stats.last_debug_stream_mode);
 	sfb_put_u8(&b, stats.last_enqueue_success_mask);
+	sfb_finish_emit(&b);
+}
+
+static void handle_serial_cmd_get_recovery_stats(const serial_command_context_t *ctx)
+{
+	const uint8_t *rxBuffer = ctx->data;
+	reset_guard_info_t guard;
+	capsense_uart_stats_t capsense;
+	led_ws2812_recovery_stats_t led;
+	usb_reporter_watchdog_stats_t usb;
+	serial_frame_builder_t b;
+	uint8_t flags = 0u;
+
+	/* Read-only on purpose: the fault record and the recovery counters are the
+	 * only evidence of a silent self-recovery, so this command has no reset
+	 * form. Two counters still share the reset of their legacy stats frame:
+	 * 0x19 01 clears cdc_abort_count and 0x29 01 clears touch_abort_count. */
+	if (rxBuffer[2] != 0u) {
+		return;
+	}
+
+	reset_guard_get_info(&guard);
+	capsense_uart_stats_get(&capsense);
+	led_ws2812_recovery_stats_get(&led);
+	usb_reporter_watchdog_stats_get(&usb);
+
+	if (guard.watchdog_running != 0u) {
+		flags |= RECOVERY_STATS_FLAG_WATCHDOG_RUNNING;
+	}
+	if (guard.safe_mode != 0u) {
+		flags |= RECOVERY_STATS_FLAG_SAFE_MODE;
+	}
+
+	/* Hosts key on the leading layout byte and must ignore trailing bytes they
+	 * do not know: grow this frame by appending only, never reorder. The
+	 * replies travel as one 64-byte Vendor HID report, so 60 payload bytes is
+	 * the ceiling. */
+	sfb_begin(&b, SERIAL_CMD_GET_RECOVERY_STATS);
+	sfb_put_u8(&b, RECOVERY_STATS_LAYOUT_VERSION);
+	sfb_put_u8(&b, guard.last_reset_cause);
+	sfb_put_u8(&b, guard.last_fault_reason);
+	sfb_put_u8(&b, guard.consecutive_unhealthy);
+	sfb_put_u8(&b, flags);
+	sfb_put(&b, &guard.last_fault_pc, sizeof(guard.last_fault_pc));
+	sfb_put(&b, &guard.last_fault_lr, sizeof(guard.last_fault_lr));
+	sfb_put(&b, &capsense.ambiguous_frame_count, sizeof(capsense.ambiguous_frame_count));
+	sfb_put(&b, &led.dma_error_count, sizeof(led.dma_error_count));
+	sfb_put(&b, &led.recovery_count, sizeof(led.recovery_count));
+	sfb_put(&b, &led.timeout_recovery_count, sizeof(led.timeout_recovery_count));
+	sfb_put(&b, &usb.cdc_abort_count, sizeof(usb.cdc_abort_count));
+	sfb_put(&b, &usb.custom_abort_count, sizeof(usb.custom_abort_count));
+	sfb_put(&b, &usb.vendor_abort_count, sizeof(usb.vendor_abort_count));
+	sfb_put(&b, &usb.keyboard_abort_count, sizeof(usb.keyboard_abort_count));
+	sfb_put(&b, &usb.touch_abort_count, sizeof(usb.touch_abort_count));
 	sfb_finish_emit(&b);
 }
 
@@ -786,6 +843,7 @@ static const serial_command_entry_t serial_command_table[] = {
 	{ SERIAL_CMD_GET_USB_CDC_STATS, handle_serial_cmd_get_usb_cdc_stats },
 	{ SERIAL_CMD_GET_TOUCH_HID_STATS, handle_serial_cmd_get_touch_hid_stats },
 	{ SERIAL_CMD_GET_CAPSENSE_DEBUG_STATS, handle_serial_cmd_get_capsense_debug_stats },
+	{ SERIAL_CMD_GET_RECOVERY_STATS, handle_serial_cmd_get_recovery_stats },
 	{ SERIAL_CMD_GET_CONTROLLER_ROLE, handle_serial_cmd_get_controller_role },
 	{ SERIAL_CMD_SET_CONTROLLER_ROLE, handle_serial_cmd_set_controller_role },
 	{ SERIAL_CMD_SCAN_START, handle_serial_cmd_scan_start },
