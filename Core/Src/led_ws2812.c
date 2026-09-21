@@ -36,6 +36,14 @@ static volatile uint8_t led_refresh_pending = 0u;
 static volatile uint8_t led_dma_active = 0u;
 static volatile uint8_t led_dma_error = 0u;
 static uint32_t led_dma_start_tick = 0u;
+/* Recovery hides the fault from the player, so without a count a unit that
+ * recovers every pass looks healthy. One writer context per counter (error:
+ * DMA1_Channel1 ISR; recovery/timeout: LED task) so no increment can be lost,
+ * and a 32-bit load is atomic on Cortex-M4 so readers in other tasks need no
+ * lock. Since boot: led_ws2812_reset() must not erase the fault history. */
+static volatile uint32_t led_dma_error_count = 0u;
+static volatile uint32_t led_recovery_count = 0u;
+static volatile uint32_t led_timeout_recovery_count = 0u;
 
 void LED_set(uint8_t led_no,uint8_t r,uint8_t g,uint8_t b){
 	if(led_no >= BUTTON_LED_COUNT){
@@ -121,6 +129,14 @@ static uint8_t led_recover_dma(void)
 	__HAL_DMA_CLEAR_FLAG(dma, __HAL_DMA_GET_GI_FLAG_INDEX(dma));
 	HAL_NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
 	__HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0u);
+	/* Classify before the flag is cleared: "fault reported" and "completion
+	 * never arrived" point at different causes. A failed start also sets the
+	 * flag from the task, so flagged recoveries (recovery - timeout) exceeding
+	 * dma_error_count means Start_DMA itself was refused. */
+	if (led_dma_error == 0u) {
+		led_timeout_recovery_count++;
+	}
+	led_recovery_count++;
 	led_dma_error = 0u;
 	led_dma_active = 0u;
 	led_refresh_pending = 1u;
@@ -164,11 +180,25 @@ void led_ws2812_reset(void)
 	led_dma_start_tick = 0u;
 }
 
+void led_ws2812_recovery_stats_get(led_ws2812_recovery_stats_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	/* Lock-free snapshot. Load the subset counter first so a recovery landing
+	 * between the loads can never show timeout_recovery_count above
+	 * recovery_count. */
+	out->timeout_recovery_count = led_timeout_recovery_count;
+	out->recovery_count = led_recovery_count;
+	out->dma_error_count = led_dma_error_count;
+}
+
 void HAL_TIM_ErrorCallback(TIM_HandleTypeDef *htim)
 {
 	if ((htim != NULL) && (htim->Instance == TIM3) &&
 			(htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2)) {
 		/* ISR only records the fault. LED task owns the stop/restart sequence. */
+		led_dma_error_count++;
 		led_dma_error = 1u;
 		led_dma_active = 1u;
 	}

@@ -126,6 +126,9 @@ class RuntimeRecoveryTests(unittest.TestCase):
     def test_led_fast_completion_and_tick_wrap(self):
         self.run_case("ws2812", 4)
 
+    def test_led_recovery_is_counted(self):
+        self.run_case("ws2812", 5)
+
     def test_uart_led_compatibility_commands(self):
         self.run_case("mai2led", 0)
 
