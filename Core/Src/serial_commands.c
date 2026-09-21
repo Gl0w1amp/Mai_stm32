@@ -21,6 +21,7 @@
 #include "benchmark.h"
 #include "serial_checksum.h"
 #include "byte_pack.h"
+#include "critical_section.h"
 #include "usbd_desc.h"
 #include "usbd_hid_custom_if.h"
 #include "usb_reporter.h"
@@ -54,7 +55,6 @@ extern const char VERSION[];
 extern volatile uint8_t debug_exit_reset_pending;
 extern volatile uint32_t debug_exit_reset_deadline_ms;
 extern osThreadId CommandTaskHandle;
-extern volatile uint32_t benchmark_quiet_until_ms;
 extern volatile uint8_t benchmark_event_pending;
 extern volatile uint32_t benchmark_event_due_ms;
 extern volatile uint32_t benchmark_event_sequence;
@@ -62,15 +62,39 @@ extern volatile uint8_t benchmark_event_transport;
 extern volatile uint8_t touch_scan_flag;
 
 static volatile uint32_t heart_beat_deadline_ms = 0;
+static volatile uint8_t heart_beat_armed = 0;
 
 void heart_beat_refresh(void)
 {
+	/* Deadline and latch change together: UsbTx_Task preempts the refreshing
+	 * task, and must never pair armed=1 with the previous deadline or clear
+	 * a latch that was just re-armed. */
+	uint32_t primask = critical_section_enter();
+
 	heart_beat_deadline_ms = HAL_GetTick() + HEART_BEAT_HOLD_MS;
+	heart_beat_armed = 1u;
+	critical_section_exit(primask);
 }
 
 uint8_t heart_beat_active(void)
 {
-	return ((int32_t)(heart_beat_deadline_ms - HAL_GetTick()) > 0) ? 1u : 0u;
+	uint8_t active = 0u;
+	uint32_t primask = critical_section_enter();
+
+	/* The signed difference alone turns positive again 2^31 ms (24.86 days)
+	 * after the last refresh, which suppressed normal key mapping until the
+	 * tick wrapped. Latch the expiry so a stale deadline is never compared
+	 * again. */
+	if (heart_beat_armed != 0u) {
+		if ((int32_t)(heart_beat_deadline_ms - HAL_GetTick()) > 0) {
+			active = 1u;
+		} else {
+			heart_beat_armed = 0u;
+		}
+	}
+	critical_section_exit(primask);
+
+	return active;
 }
 
 uint8_t controller_role_normalize(uint8_t role)
@@ -572,7 +596,7 @@ static void handle_serial_cmd_benchmark(const serial_command_context_t *ctx)
 	if (rxBuffer[2] > BENCHMARK_MAX_PAYLOAD || rxLen < expected_len) {
 		return;
 	}
-	benchmark_quiet_until_ms = HAL_GetTick() + BENCHMARK_QUIET_PERIOD_MS;
+	benchmark_quiet_arm(BENCHMARK_QUIET_PERIOD_MS);
 	serial_send_benchmark_reply(SERIAL_CMD_BENCHMARK, rxBuffer + 3, rxBuffer[2], dispatch_cycles);
 }
 
@@ -593,7 +617,7 @@ static void handle_serial_cmd_benchmark_event(const serial_command_context_t *ct
 	benchmark_event_transport = 1;
 	benchmark_event_pending = 1;
 	taskEXIT_CRITICAL();
-	benchmark_quiet_until_ms = HAL_GetTick() + delay_ms + BENCHMARK_QUIET_PERIOD_MS;
+	benchmark_quiet_arm(delay_ms + BENCHMARK_QUIET_PERIOD_MS);
 }
 
 static void handle_serial_cmd_benchmark_hid_event(const serial_command_context_t *ctx)
@@ -615,7 +639,7 @@ static void handle_serial_cmd_benchmark_hid_event(const serial_command_context_t
 	benchmark_event_transport = 2;
 	benchmark_event_pending = 1;
 	taskEXIT_CRITICAL();
-	benchmark_quiet_until_ms = HAL_GetTick() + delay_ms + BENCHMARK_QUIET_PERIOD_MS;
+	benchmark_quiet_arm(delay_ms + BENCHMARK_QUIET_PERIOD_MS);
 }
 
 static void handle_serial_cmd_heart_beat(const serial_command_context_t *ctx)

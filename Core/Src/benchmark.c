@@ -14,13 +14,15 @@
 #include "serial_checksum.h"
 #include "byte_pack.h"
 #include "benchmark.h"
+#include "critical_section.h"
 
 #define BENCHMARK_EVENT_PAYLOAD 8
 #define BENCHMARK_EVENT_REPLY_PAYLOAD 24
 #define BENCHMARK_EVENT_DELAY_MS_DEFAULT 10
 #define BENCHMARK_QUIET_PERIOD_MS 30
 
-volatile uint32_t benchmark_quiet_until_ms = 0;
+static volatile uint32_t benchmark_quiet_until_ms = 0;
+static volatile uint8_t benchmark_quiet_armed = 0;
 volatile uint8_t benchmark_event_pending = 0;
 volatile uint32_t benchmark_event_due_ms = 0;
 volatile uint32_t benchmark_event_sequence = 0;
@@ -91,9 +93,37 @@ uint32_t benchmark_read_u32_le(const uint8_t *src)
 		(((uint32_t) src[3]) << 24);
 }
 
+void benchmark_quiet_arm(uint32_t duration_ms)
+{
+	/* Deadline and latch change together: UsbTx_Task preempts Command_Task,
+	 * and must never pair armed=1 with the previous deadline or clear a
+	 * latch that was just re-armed. */
+	uint32_t primask = critical_section_enter();
+
+	benchmark_quiet_until_ms = HAL_GetTick() + duration_ms;
+	benchmark_quiet_armed = 1u;
+	critical_section_exit(primask);
+}
+
 uint8_t benchmark_quiet_active(void)
 {
-	return ((int32_t)(benchmark_quiet_until_ms - HAL_GetTick()) > 0) ? 1 : 0;
+	uint8_t active = 0u;
+	uint32_t primask = critical_section_enter();
+
+	/* The signed difference alone turns positive again 2^31 ms (24.86 days)
+	 * after any deadline - including the never-armed 0 - which silenced the
+	 * CDC live stream until the tick wrapped. Latch the expiry so a stale
+	 * deadline is never compared again. */
+	if (benchmark_quiet_armed != 0u) {
+		if ((int32_t)(benchmark_quiet_until_ms - HAL_GetTick()) > 0) {
+			active = 1u;
+		} else {
+			benchmark_quiet_armed = 0u;
+		}
+	}
+	critical_section_exit(primask);
+
+	return active;
 }
 
 static void serial_send_benchmark_event(uint32_t sequence, uint64_t event_cycles)
