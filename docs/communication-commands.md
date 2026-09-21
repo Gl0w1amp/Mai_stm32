@@ -103,7 +103,7 @@ System management and information.
 | Cmd  | Name | Payload | Response | Description |
 |:-----|:-----|:--------|:---------|:------------|
 | `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot). |
-| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the host-active window used by keyboard emulation and enables periodic CDC `AUTO_SCAN` reports while active. |
+| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed and, unless touch scan is enabled (`{STAT}`), CDC carries periodic `AUTO_SCAN` reports (see Device Reports below). |
 | `0x1A` | `GET_CONTROLLER_ROLE` | None | `FF 1A 03 [role] [pid_L] [pid_H] [CS]` | Read the persisted controller role. `role=1` means 1P, `role=2` means 2P. The returned PID matches the active USB identity. |
 | `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots so USB re-enumerates with the matching PID. |
 | `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode). |
@@ -196,8 +196,36 @@ other counters hold until the next reset. Mechanisms and expected values:
 
 The device sends touch/status data to the host automatically over CDC based on state.
 
+CDC IN carries one live stream at a time, at most one frame every 2 ms:
+
+| `Touch Scan Flag` (`{STAT}`) | Heartbeat active | CDC live stream |
+|:---|:---|:---|
+| enabled | no | Touch Scan Frame |
+| enabled | yes | Touch Scan Frame |
+| not enabled | yes | Auto Scan Report |
+| not enabled | no | none |
+
+`{STAT}` decides because it names the reader of the COM port: a game that opened
+the port itself parses Touch Scan Frames and nothing else, while a heartbeat can
+come from any transport (an IO DLL sends it over Vendor HID without ever opening
+the port). Earlier firmware, from v1.3.0 (Vendor HID as a command transport)
+on, let a heartbeat switch the port to Auto Scan Reports even with touch scan
+enabled, and that game lost touch for as long as the heartbeats kept coming. IO
+DLLs that read Auto Scan Reports from the COM port send heartbeats and never
+`{STAT}`, so nothing changes for them.
+
+The flag stays set until `{HALT}`, `{RSET}`, any `{L...}` / `{R...}` command, a
+`HEART_BEAT` received **on the COM port**, or a reset; closing the COM port does
+not clear it. The COM-port heartbeat is what lets an IO DLL that reads Auto Scan
+Reports take the port over after a game that never sent `{HALT}`: whoever
+heartbeats on the port owns it and reads binary frames. A heartbeat over Vendor
+HID leaves the flag alone.
+
+Both streams are off in debug mode and during a benchmark quiet period.
+
 ### Auto Scan Report (0x01)
-Sent periodically when `Heartbeat > 0`.
+Sent periodically while a heartbeat is active (`HEART_BEAT` within the last
+300 ms) and the `Touch Scan Flag` is not enabled.
 
 **Frame Size**: 14 bytes
 **Format**:
@@ -209,7 +237,8 @@ Sent periodically when `Heartbeat > 0`.
 - **Touch0..6**: 7 bytes containing 34 touch sensor bits (packed 5 bits per byte).
 
 ### Touch Scan Frame (0x28)
-Sent when `Heartbeat == 0` and `Touch Scan Flag` is enabled (via `{STAT}`).
+Sent periodically while the `Touch Scan Flag` is enabled (via `{STAT}`), with or
+without a heartbeat.
 
 **Frame Size**: 9 bytes
 **Format**:
@@ -257,7 +286,7 @@ These commands start with `{` (`0x7B`) and are 6 bytes long. They are primarily 
 |:--------|:------------|:---------|
 | `{STAT}` | Enable Touch Scan reporting (sets `touch_scan_flag = 1`). | None |
 | `{HALT}` | Legacy compatibility command. Sets `touch_scan_flag = 0`. | None |
-| `{RSET}` | No-op (Reset placeholder). | `(RSET)` |
+| `{RSET}` | Clears the `Touch Scan Flag`. | None |
 | `{R...}` | Player 2 commands (e.g., `{Rrat}`, `{Rsen}`).<br>Currently placeholders, echoes command. | `(R...)` |
 | `{L...}` | Player 1 commands (e.g., `{Lrat}`, `{Lsen}`).<br>Currently placeholders, echoes command. | `(L...)` |
 

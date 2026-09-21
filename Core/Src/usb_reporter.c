@@ -515,12 +515,24 @@ static void usb_reporter_maybe_enqueue_cdc_live(uint8_t debug_flag,
 	input_snapshot_t snapshot;
 	uint8_t report[14] = {0};
 	uint8_t report_len = 0u;
+	uint8_t binary_stream;
 	uint32_t now;
 
 	if ((debug_flag != 0u) || (benchmark_quiet != 0u)) {
 		return;
 	}
-	if ((heartbeat_active == 0u) &&
+	/* A heartbeat says that some host wants IO mode; it does not say who reads
+	 * the COM port, and it arrives from any transport (the Rust IO DLL sends it
+	 * over vendor HID and never opens the port). {STAT} does say it: a game that
+	 * opened the port itself parses "(.......)" frames there and nothing else.
+	 * Letting the heartbeat pick the frame (every release since v1.3.0 made
+	 * vendor HID a command transport) switched that port to FF 01 frames for as
+	 * long as heartbeats kept coming, and the game lost touch. So the binary
+	 * frame is for a port nobody enabled touch scan on: the CDC IO DLLs, which
+	 * send heartbeats on the port and never {STAT}. */
+	binary_stream = (uint8_t)((heartbeat_active != 0u) &&
+			(touch_scan_enabled == 0u));
+	if ((binary_stream == 0u) &&
 			((touch_scan_enabled == 0u) ||
 			(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34))) {
 		return;
@@ -534,7 +546,7 @@ static void usb_reporter_maybe_enqueue_cdc_live(uint8_t debug_flag,
 		return;
 	}
 
-	if (heartbeat_active != 0u) {
+	if (binary_stream != 0u) {
 		if (serial_reports_build_live_state_frame(SERIAL_CMD_AUTO_SCAN,
 				&snapshot, report, &report_len) != 0u) {
 			if (usb_reporter_cdc_update_live_latest(report, report_len) != 0u) {

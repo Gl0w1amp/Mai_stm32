@@ -42,6 +42,7 @@
 typedef struct {
 	const uint8_t *data;
 	uint8_t len;
+	uint8_t transport;
 	uint64_t dispatch_cycles;
 } serial_command_context_t;
 
@@ -703,6 +704,16 @@ static void handle_serial_cmd_heart_beat(const serial_command_context_t *ctx)
 	if(rxBuffer[2] != 0){
 		return;
 	}
+	/* A heartbeat ON THE COM PORT comes from the program that owns the port,
+	 * and every such host reads the binary FF 01 stream (the CDC IO DLLs; none
+	 * of them sends {STAT}). touch_scan_flag outlives the game that set it:
+	 * closing the port does not clear it, so a CDC IO DLL started after a
+	 * direct-mode session would be fed ASCII touch frames until a reset. A
+	 * heartbeat over vendor HID says nothing about who reads the COM port and
+	 * leaves the flag alone. */
+	if (ctx->transport == SERIAL_COMMAND_TRANSPORT_CDC) {
+		touch_scan_flag = 0u;
+	}
 	heart_beat_refresh();
 	return;
 }
@@ -891,6 +902,7 @@ void serial_commands_process_frame(const serial_frame_t *frame,
 
 	ctx.data = frame->data;
 	ctx.len = frame->len;
+	ctx.transport = frame->transport;
 	ctx.dispatch_cycles = dispatch_cycles;
 
 	for (uint8_t i = 0u; i < (uint8_t)(sizeof(serial_command_table) /
