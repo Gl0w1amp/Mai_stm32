@@ -324,6 +324,17 @@ uint8_t LED_ConfigSet(uint8_t idle_effect, uint8_t idle_brightness,
 	led_idle_effect = idle_effect;
 	led_idle_brightness = idle_brightness;
 	led_host_timeout_ms = host_timeout_ms;
+	/* Re-arm the host deadline with the new timeout. Only a host LED frame
+	 * armed it so far: a timeout enabled (0 -> N) under host control kept the
+	 * deadline at 0, which led_time_reached() reads as "reached" below 2^31 ms
+	 * of uptime (host control dropped at once) and as "never" above it (no
+	 * timeout until the next frame); N -> M kept the old deadline. Same rule
+	 * as LED_NotifyHostControl(). The caller holds LED_StateLock, like every
+	 * other writer and reader of the deadline. */
+	if (led_mode == LED_MODE_HOST_CONTROLLED) {
+		led_host_deadline_ms = (host_timeout_ms != 0u) ?
+				(HAL_GetTick() + host_timeout_ms) : 0u;
+	}
 	return 1u;
 }
 
