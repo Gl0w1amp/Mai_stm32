@@ -49,6 +49,7 @@
 #include "benchmark.h"
 #include "debug_mode.h"
 #include "app_state.h"
+#include "reset_guard.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -231,6 +232,9 @@ void Touch_Task(void const * argument)
 	heart_beat_refresh();
 	while(1)
 	{
+		/* Every task loop checks in once per pass; UsbTx_Task only feeds the
+		 * watchdog after all five have been seen (reset_guard.c). */
+		reset_guard_checkin(RESET_GUARD_TASK_TOUCH);
 		osDelay(TOUCH_REPORT_PERIOD_MS);
 		capsense_service_pending_reset();
 		benchmark_emit_pending_event();
@@ -271,6 +275,7 @@ void Button_Task(void const * argument)
 	memset(current_button_status, 0, sizeof(current_button_status));
 	input_snapshot_publish_buttons(current_button_status, HAL_GetTick());
 	while(1){
+		reset_guard_checkin(RESET_GUARD_TASK_BUTTON);
 		osDelay(3);
 		button_scan();
 		capsense_sim_maybe_generate_buttons(button, HAL_GetTick());
@@ -295,6 +300,7 @@ void Command_Task(void const * argument)
   benchmark_counter_init();
 	for(;;)
   {
+	reset_guard_checkin(RESET_GUARD_TASK_COMMAND);
 	(void) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
 	(void) serial_command_drain_rx_stream();
 	while (serial_command_pop(&rx_frame)) {
@@ -330,6 +336,9 @@ void LED_Task(void const * argument)
 		LED_StateUnlock();
 	}
 	while(1){
+		/* Before the lock: LED_StateLock() waits forever, so a holder that
+		 * never releases it shows up as this task going silent. */
+		reset_guard_checkin(RESET_GUARD_TASK_LED);
 		if (LED_StateLock() != 0u) {
 			/* Serial USB commands and this task share the LED engine. Hold one
 			 * mutex across protocol updates, fades and DMA-buffer construction so
@@ -351,9 +360,13 @@ void UsbTx_Task(void const * argument)
 	(void) argument;
 
 	for(;;){
+		reset_guard_checkin(RESET_GUARD_TASK_USBTX);
 		usb_reporter_service(debug_flag, debug_stream_mode,
 				heart_beat_active(), touch_scan_flag,
 				benchmark_quiet_active());
+		/* Supervisor lives in the highest-priority task so a busy lower task
+		 * cannot delay a feed that every task has already earned. */
+		reset_guard_supervise(HAL_GetTick());
 		osDelay(1);
 	}
   /* USER CODE END UsbTx_Task */
@@ -361,6 +374,26 @@ void UsbTx_Task(void const * argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+/* Called from the context switch (PendSV, interrupts masked) when the outgoing
+ * task has overrun its stack. The overrun has already corrupted the heap block
+ * below the stack, so nothing here may rely on RTOS state. The name tag and TCB
+ * address identify the task in the retained fault record. */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+	uint32_t name_tag = 0u;
 
+	if (pcTaskName != NULL) {
+		memcpy(&name_tag, pcTaskName, sizeof(name_tag));
+	}
+	reset_guard_fault(RESET_GUARD_FAULT_STACK_OVERFLOW, (uint32_t)xTask, name_tag);
+}
+
+/* A failed kernel allocation hands a NULL handle to code that mostly cannot
+ * continue without it; callers that checked ended in Error_Handler() anyway. */
+void vApplicationMallocFailedHook(void)
+{
+	reset_guard_fault(RESET_GUARD_FAULT_MALLOC_FAILED,
+			(uint32_t)__builtin_return_address(0), 0u);
+}
 /* USER CODE END Application */
 

@@ -32,6 +32,7 @@
 #include "usb_device.h"
 #include "flash.h"
 #include "usbd_desc.h"
+#include "reset_guard.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -81,6 +82,13 @@ int main(void)
   {
     Enhanced_Jump_To_DFU_Mode();
   }
+  /* Classify this reset and consume any recorded fault before HAL/clock init
+   * gets a chance to fail again: Error_Handler() and the fault handlers now
+   * reset instead of spinning, and only this boot record keeps that from
+   * becoming a reset loop. Must stay after the DFU check (that path relies on
+   * nothing having run) and needs no clocks or HAL. May not return: a fault
+   * loop is handed to the Affine bootloader. */
+  reset_guard_boot();
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -232,11 +240,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
+  /* Spinning here with interrupts off left the controller dead until a power
+   * cycle. Record the call site and reset; reset_guard_boot() bounds the
+   * retries and hands a persistent failure to the bootloader. */
   __disable_irq();
-  while (1)
-  {
-  }
+  reset_guard_fault(RESET_GUARD_FAULT_ERROR_HANDLER,
+      (uint32_t)__builtin_return_address(0), 0u);
   /* USER CODE END Error_Handler_Debug */
 }
 

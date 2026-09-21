@@ -25,6 +25,7 @@
 #include "usbd_desc.h"
 #include "usbd_hid_custom_if.h"
 #include "usb_reporter.h"
+#include "reset_guard.h"
 #include <string.h>
 
 #define BENCHMARK_EVENT_PAYLOAD 8u
@@ -400,6 +401,8 @@ static void handle_serial_cmd_set_controller_role(const serial_command_context_t
 	if (ok != 0u) {
 		osDelay(100);
 		__disable_irq();
+		/* Intentional reset, not a watchdog one (see reset_guard.h). */
+		reset_guard_prepare_intentional_reset();
 		NVIC_SystemReset();
 	}
 }
@@ -539,6 +542,8 @@ static void handle_serial_cmd_reset(const serial_command_context_t *ctx)
 	osDelay(100);
 	// Perform software reset
 	__disable_irq();
+	/* Intentional reset, not a watchdog one (see reset_guard.h). */
+	reset_guard_prepare_intentional_reset();
 	NVIC_SystemReset();
 }
 

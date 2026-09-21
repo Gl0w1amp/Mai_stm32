@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "capsense.h"
+#include "reset_guard.h"
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -49,12 +50,53 @@ extern uint8_t led_uart_buffer_rx[64];
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
-
+/* The fault handlers must reach RESET_GUARD_EXCEPTION_SHIM with LR still
+ * holding EXC_RETURN and SP still pointing at the stacked frame, so they may
+ * not have a compiler prologue. The definitions below are CubeMX-generated;
+ * the attribute is attached here so regeneration keeps it. */
+void HardFault_Handler(void) __attribute__((naked));
+void MemManage_Handler(void) __attribute__((naked));
+void BusFault_Handler(void) __attribute__((naked));
+void UsageFault_Handler(void) __attribute__((naked));
+void reset_guard_exception(const uint32_t *frame, uint32_t exc_return, uint32_t reason)
+		__attribute__((noreturn, used));
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* EXC_RETURN bit 2 tells which stack holds the exception frame. The reason is
+ * a literal because the assembler cannot see the C macros; the asserts keep
+ * the two in step. */
+_Static_assert(RESET_GUARD_FAULT_HARDFAULT == 1u, "shim literal out of step");
+_Static_assert(RESET_GUARD_FAULT_MEMMANAGE == 2u, "shim literal out of step");
+_Static_assert(RESET_GUARD_FAULT_BUSFAULT == 3u, "shim literal out of step");
+_Static_assert(RESET_GUARD_FAULT_USAGEFAULT == 4u, "shim literal out of step");
+#define RESET_GUARD_EXCEPTION_SHIM(reason_literal) \
+	__asm volatile ( \
+		"tst lr, #4\n" \
+		"ite eq\n" \
+		"mrseq r0, msp\n" \
+		"mrsne r0, psp\n" \
+		"mov r1, lr\n" \
+		"movs r2, #" reason_literal "\n" \
+		"b reset_guard_exception\n")
 
+void reset_guard_exception(const uint32_t *frame, uint32_t exc_return, uint32_t reason)
+{
+	uint32_t address = (uint32_t)frame;
+	uint32_t pc = 0u;
+	uint32_t lr = exc_return;
+
+	/* A fault caused by a wild or overflowed stack pointer leaves the frame
+	 * outside RAM; reading it would fault again inside the handler and lock
+	 * the core up with no reset at all. */
+	if (((address & 3u) == 0u) && (address >= SRAM_BASE) &&
+			(address <= (SRAM_BASE + SRAM1_SIZE_MAX + SRAM2_SIZE + CCMSRAM_SIZE - 32u))) {
+		lr = frame[5];
+		pc = frame[6];
+	}
+	reset_guard_fault((uint8_t)reason, pc, lr);
+}
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -81,7 +123,9 @@ extern TIM_HandleTypeDef htim2;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  /* NMI here means a flash ECC or clock-security failure; spinning left the
+   * controller dead until a power cycle. */
+  reset_guard_fault(RESET_GUARD_FAULT_NMI, 0u, 0u);
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
    while (1)
@@ -96,7 +140,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  RESET_GUARD_EXCEPTION_SHIM("1");
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -111,7 +155,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  RESET_GUARD_EXCEPTION_SHIM("2");
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -126,7 +170,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  RESET_GUARD_EXCEPTION_SHIM("3");
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -141,7 +185,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  RESET_GUARD_EXCEPTION_SHIM("4");
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {

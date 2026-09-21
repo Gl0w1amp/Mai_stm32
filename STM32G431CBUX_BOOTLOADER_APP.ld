@@ -18,10 +18,12 @@
 ENTRY(Reset_Handler)
 
 /* _estack sits at the top of the linker-managed RAM. RAM LENGTH below is
- * deliberately 256 bytes short of the physical 32K so the topmost word
- * (0x20007F00) is left outside this region for the DFU / Affine-bootloader
- * reset marker (Core/Src/dfu_jump.c). Keeping _estack below the marker means the
- * descending MSP stack cannot clobber it. */
+ * deliberately 256 bytes short of the physical 32K so 0x20007F00..0x20007FFF
+ * stays outside this region, untouched by startup code and by the stack:
+ *   0x20007F00  DFU / Affine-bootloader reset marker word (Core/Src/dfu_jump.c)
+ *   0x20007F10  16-byte reset-guard boot record (Core/Src/reset_guard.c)
+ * Both must survive a reset. Keeping _estack below them means the descending
+ * MSP stack cannot clobber them. */
 _estack = ORIGIN(RAM) + LENGTH(RAM);
 
 /* Reserved for rare newlib allocations such as lock bootstrap.
@@ -32,7 +34,7 @@ _Min_Stack_Size = 0x800;
 
 MEMORY
 {
-  RAM   (xrw) : ORIGIN = 0x20000000, LENGTH = 0x7F00  /* 32K - 256B reset-marker reserve */
+  RAM   (xrw) : ORIGIN = 0x20000000, LENGTH = 0x7F00  /* 32K - 256B reserve: reset marker + reset-guard record */
   FLASH (rx)  : ORIGIN = 0x08006000, LENGTH = 92K
 }
 

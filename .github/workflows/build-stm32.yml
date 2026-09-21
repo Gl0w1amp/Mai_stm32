@@ -166,6 +166,7 @@ jobs:
                 ../Core/Src/led_ws2812.c \
                 ../Core/Src/led_state.c \
                 ../Core/Src/mai2led.c \
+                ../Core/Src/reset_guard.c \
                 ../Core/Src/serial_commands.c \
                 ../Core/Src/serial_protocol.c \
                 ../Core/Src/serial_reports.c \

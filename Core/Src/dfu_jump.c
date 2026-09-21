@@ -6,12 +6,16 @@
   */
 
 #include "main.h"
+#include "reset_guard.h"
 
 /* Magic pattern stored in RAM to indicate DFU request.
- * The marker word at 0x20007F00 is reserved by the linker script
- * (STM32G431CBUX_BOOTLOADER_APP.ld puts _estack below it), so the descending
- * MSP stack cannot clobber it. The Affine address below must stay byte-for-byte
- * in sync with the separate Affine bootloader, which reads this fixed address. */
+ * The linker script (STM32G431CBUX_BOOTLOADER_APP.ld) keeps the top 256 bytes
+ * of SRAM, 0x20007F00..0x20007FFF, out of every region and puts _estack below
+ * them, so the descending MSP stack cannot clobber them. Two tenants:
+ *   0x20007F00  this marker word (4 bytes)
+ *   0x20007F10  the 16-byte reset-guard record (Core/Src/reset_guard.c)
+ * The Affine address below must stay byte-for-byte in sync with the separate
+ * Affine bootloader, which reads this fixed address. */
 #define DFU_REQUEST_SIGNATURE   0xDEADBEEF
 #define DFU_REQUEST_ADDRESS     (0x20000000 + 0x7F00)
 
@@ -32,7 +36,11 @@ void Request_DFU_Mode_And_Reset(void)
     __DSB();
     __ISB();
     
-    /* Perform system reset */
+    /* Perform system reset. Announce it first: the bootloader removes the
+     * RCC reset flags, so an armed reset-guard marker left behind would make
+     * the next boot count this as a watchdog reset. Interrupts are off from
+     * here on; nothing below may block. */
+    reset_guard_prepare_intentional_reset();
     NVIC_SystemReset();
 }
 
@@ -47,6 +55,9 @@ void Request_Affine_Bootloader_And_Reset(void)
     __DSB();
     __ISB();
 
+    /* Intentional reset: see Request_DFU_Mode_And_Reset(). Also reached from
+     * reset_guard_boot() before the scheduler exists. */
+    reset_guard_prepare_intentional_reset();
     NVIC_SystemReset();
 }
 

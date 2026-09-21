@@ -123,7 +123,14 @@ See http://www.FreeRTOS.org/RTOS-Cortex-M3-M4.html. */
 /* Normal assert() semantics without relying on the provision of an assert.h
 header file. */
 /* USER CODE BEGIN 1 */
-#define configASSERT( x ) if ((x) == 0) {taskDISABLE_INTERRUPTS(); for( ;; );}
+/* A failed assert used to spin forever with interrupts off, leaving the
+ * controller dead until a power cycle. Record the call site and reset instead
+ * (reset_guard.c). Same guard as above, plus the assembler check, because this
+ * header is not only seen by C translation units. */
+#if (defined(__ICCARM__) || defined(__CC_ARM) || defined(__GNUC__)) && !defined(__ASSEMBLER__)
+  void reset_guard_assert_failed(void) __attribute__((noreturn));
+#endif
+#define configASSERT( x ) if ((x) == 0) { reset_guard_assert_failed(); }
 /* USER CODE END 1 */
 
 /* Definitions that map the FreeRTOS port interrupt handlers to their CMSIS
@@ -138,6 +145,12 @@ standard names. */
 
 /* USER CODE BEGIN Defines */
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
+/* A task stack overrun silently corrupts the neighbouring heap block (another
+ * task's TCB), and a failed kernel allocation leaves a NULL handle behind. Both
+ * hooks (app_freertos.c) record the event and reset through reset_guard.c.
+ * Method 2 also checks the last 16 stack bytes on every context switch. */
+#define configCHECK_FOR_STACK_OVERFLOW           2
+#define configUSE_MALLOC_FAILED_HOOK             1
 /* USER CODE END Defines */
 
 #endif /* FREERTOS_CONFIG_H */
