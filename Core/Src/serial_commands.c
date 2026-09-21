@@ -119,39 +119,49 @@ static void handle_serial_cmd_led(const serial_command_context_t *ctx)
 	return;
 }
 
+/* LED_BUTTON (0x14) payload layouts, 8 button LEDs each. The payload length is
+ * the only thing that tells them apart, so it has to match one exactly.
+ * Affine_IO sends 56 over vendor HID and 24 over CDC, the C IO DLLs send 24. */
+#define LED_BUTTON_LEN_RGB 24u		/* 8 x [R G B], shown at once */
+#define LED_BUTTON_LEN_RGB_SPEED 25u	/* 8 x [R G B] + one Speed for all 8 */
+#define LED_BUTTON_LEN_RGBS 32u		/* 8 x [R G B Speed] */
+#define LED_BUTTON_LEN_FADE 56u		/* 8 x [startR G B targetR G B Speed] */
+
 static void handle_serial_cmd_led_button(const serial_command_context_t *ctx)
 {
 	const uint8_t *rxBuffer = ctx->data;
 
-	if (rxBuffer[2] == 56u) {
+	/* Every length from 24 up that was not a known layout used to be read as
+	 * "24 colour bytes + Speed": a host sending a layout this firmware does not
+	 * know (the 56-byte one, up to v1.3.2) got garbage colours and lost the
+	 * local LED mode to host control. Such a frame is dropped like any other
+	 * malformed frame here: no render, no host control, no lock taken, and no
+	 * reply - LED_BUTTON never replies. */
+	switch (rxBuffer[2]) {
+	case LED_BUTTON_LEN_FADE:
 		if (LED_StateLock() != 0u) {
 			LED_update_button_rgb_fade(rxBuffer + 3, 8u);
 			LED_StateUnlock();
 		}
-		return;
-	}
-
-	if (rxBuffer[2] == 32u) {
+		break;
+	case LED_BUTTON_LEN_RGBS:
 		if (LED_StateLock() != 0u) {
 			LED_update_button_rgb_speed(rxBuffer + 3, 8u);
 			LED_StateUnlock();
 		}
-		return;
-	}
-
-	uint8_t speed = 0u;
-	if(rxBuffer[2] < 24u){
-		return;
-	}
-	if (LED_StateLock() != 0u) {
-		LED_SetButtonFrame(rxBuffer + 3);
-		if (rxBuffer[2] >= 25u) {
-			speed = rxBuffer[27];
+		break;
+	case LED_BUTTON_LEN_RGB:
+	case LED_BUTTON_LEN_RGB_SPEED:
+		if (LED_StateLock() != 0u) {
+			LED_SetButtonFrame(rxBuffer + 3);
+			LED_update_button((rxBuffer[2] == LED_BUTTON_LEN_RGB_SPEED) ?
+					rxBuffer[3u + LED_BUTTON_LEN_RGB] : 0u);
+			LED_StateUnlock();
 		}
-		LED_update_button(speed);
-		LED_StateUnlock();
+		break;
+	default:
+		break;
 	}
-	return;
 }
 
 static void handle_serial_cmd_led_billboard(const serial_command_context_t *ctx)
