@@ -35,10 +35,14 @@ markdown_extensions:
       alternate_style: true
   - attr_list
   - md_in_html
+  - pymdownx.tasklist:
+      custom_checkbox: true
 
 nav:
   - Home: index.md
   - Communication Commands: communication-commands.md
+  - Runtime Recovery: runtime-recovery.md
+  - Publishing Test Firmware: releasing.md
 
 repo_url: https://github.com/example/Mai_stm32
 repo_name: Mai_stm32

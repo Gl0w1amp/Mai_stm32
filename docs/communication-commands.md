@@ -72,7 +72,7 @@ Control the on-board LEDs and external lighting.
 - **Diagnostic**: currently disabled; mode value `6` is accepted for compatibility and returns to the default local mode.
 - **Error**: currently disabled; recent capsense UART/link errors no longer force a red button LED effect, and mode value `7` returns to the default local mode.
 - **Idle effects**: currently disabled; `IDLE` keeps button LEDs off.
-- **Host timeout**: default is `0 ms`, so host-controlled lighting holds the last frame until explicitly released. Setting a non-zero timeout with `LED_CONFIG` enables automatic return to the default local mode after that many milliseconds without another host LED command.
+- **Host timeout**: default is `0 ms`, so host-controlled lighting holds the last frame until explicitly released. Setting a non-zero timeout with `LED_CONFIG` enables automatic return to the default local mode after that many milliseconds without another host LED command. An accepted `LED_CONFIG` write while the LEDs are host controlled restarts the timeout from the moment of the write (a timeout of `0` disables it), also when the value is unchanged; in any other mode the write only stores the value and the next host LED command starts the timeout.
 
 ### Touch & Settings Commands
 
@@ -122,6 +122,73 @@ System management and information.
 | `0x19` | `GET_USB_CDC_STATS` | Empty or `01` | `FF 19 38 [...] [CS]` | Read CDC TX queue and retry counters. Payload `01` resets counters before reading. |
 | `0x26` | `GET_CAPSENSE_DEBUG_STATS` | Empty or `01` | `FF 26 14 [...] [CS]` | Read debug stream enqueue counters. Payload `01` resets counters before reading. |
 | `0x29` | `GET_TOUCH_HID_STATS` | Empty or `01` | `FF 29 30 [...] [CS]` | Read dedicated Touch HID frame/part/drop counters. Payload `01` resets counters before reading. See [Touch HID Protocol](touch-hid-protocol.md). |
+| `0x2C` | `GET_RECOVERY_STATS` | None | `FF 2C 31 [49 bytes] [CS]` | Read-only. Reset-guard fault record plus the capsense, WS2812 and USB in-flight-watchdog recovery counters. There is no reset form: a request with any payload is ignored without a reply. See [GET_RECOVERY_STATS (0x2C)](#get_recovery_stats-0x2c). |
+
+#### GET_RECOVERY_STATS (0x2C)
+
+Request: `FF 2C 00 2B`. Reply: `FF 2C 31 [49-byte payload] [CS]`, 53 bytes, sent
+as one Vendor HID report like the other stats replies. Offsets below are payload
+offsets (frame offset = payload offset + 3).
+
+| Offset | Type | Field |
+|:---|:---|:---|
+| 0 | u8 | `layout_version`, currently `1` |
+| 1 | u8 | `last_reset_cause` (table below) |
+| 2 | u8 | `last_fault_reason` (table below); `0` if the last reset was not a recorded fault |
+| 3 | u8 | `consecutive_unhealthy`: watchdog/fault resets in a row, including the one that caused this boot |
+| 4 | u8 | `flags`: bit 0 = watchdog running, bit 1 = safe mode (watchdog not started this boot); bits 2-7 are 0 |
+| 5 | u32 | `last_fault_pc` |
+| 9 | u32 | `last_fault_lr` |
+| 13 | u32 | capsense `ambiguous_frame_count` |
+| 17 | u32 | WS2812 `dma_error_count` |
+| 21 | u32 | WS2812 `recovery_count` (includes timeout recoveries) |
+| 25 | u32 | WS2812 `timeout_recovery_count` |
+| 29 | u32 | USB `cdc_abort_count` |
+| 33 | u32 | USB `custom_abort_count` |
+| 37 | u32 | USB `vendor_abort_count` |
+| 41 | u32 | USB `keyboard_abort_count` |
+| 45 | u32 | USB `touch_abort_count` |
+
+**Versioning rule:** the frame grows by appending fields only; existing offsets
+never move. Hosts key on `layout_version`, read the fields they know, take the
+payload size from `Len` and ignore trailing bytes. The payload cannot exceed 60
+bytes because the reply must fit one 64-byte Vendor HID report.
+
+The Affine bootloader clears the MCU reset flags before it starts the
+application, so on a board the cause is derived from the retained reset-guard
+record and is only ever `0`, `4` or `5`. Values `1`, `2` and `3` need reset
+flags that reach the application, for example a start from a debugger without
+the bootloader.
+
+| `last_reset_cause` | Name | Meaning |
+|:---|:---|:---|
+| `0` | `OTHER` | Neither a watchdog reset nor a recorded fault. Behind the bootloader this is every clean boot: power-on, NRST while the watchdog is not running, and every intentional reset (RESET, role change, DFU/bootloader entry) |
+| `1` | `POWER_ON` | Power-on / brown-out reset. Only with reset flags present |
+| `2` | `PIN` | NRST pin only. Only with reset flags present |
+| `3` | `SOFTWARE` | Intentional `NVIC_SystemReset()`. Only with reset flags present |
+| `4` | `WATCHDOG` | The watchdog was running and the reset was not announced as intentional: a hung task, but also an NRST press or a power dip that SRAM survives while the watchdog runs (counted as a watchdog reset on purpose). With reset flags present: independent or window watchdog flag |
+| `5` | `FAULT` | Reset with a recorded fault reason |
+
+| `last_fault_reason` | Name | `last_fault_pc` / `last_fault_lr` |
+|:---|:---|:---|
+| `0` | `NONE` | 0 / 0 |
+| `1` | `HARDFAULT` | Stacked PC / stacked LR. If the exception frame pointer was not usable: 0 / `EXC_RETURN` |
+| `2` | `MEMMANAGE` | Same as `1` |
+| `3` | `BUSFAULT` | Same as `1` |
+| `4` | `USAGEFAULT` | Same as `1` |
+| `5` | `NMI` | 0 / 0 |
+| `6` | `ERROR_HANDLER` | Return address of the `Error_Handler()` call / 0 |
+| `7` | `ASSERT` | Return address of the failed `configASSERT` / 0 |
+| `8` | `STACK_OVERFLOW` | TCB address of the task / first four task-name characters |
+| `9` | `MALLOC_FAILED` | Return address of the hook call, inside `pvPortMalloc` / 0 |
+| `10` | `UNKNOWN` | A fault path passed an invalid reason |
+
+The values come from `Core/Inc/reset_guard.h`. `GET_RECOVERY_STATS` itself clears
+nothing, but three of its counters are cleared by the reset forms of older
+commands: `ambiguous_frame_count` by `0x18` with payload `01`, `cdc_abort_count`
+by `0x19 01`, `touch_abort_count` by `0x29 01`. The reset-guard fields and the
+other counters hold until the next reset. Mechanisms and expected values:
+[Runtime recovery](runtime-recovery.md).
 
 ---
 
@@ -219,16 +286,34 @@ If any byte in the frame (except Sync) is `0xE0` or `0xD0`, it is escaped:
 - `0xE0` -> `0xD0 0xDF`
 - `0xD0` -> `0xD0 0xCF`
 
+**Resync**: an unescaped `0xE0` inside a partly received frame starts a new frame;
+the partial frame is dropped without a reply. This also applies right after an
+escape byte (`0xD0 0xE0` is malformed) and at the checksum position, so a
+truncated frame no longer costs the next valid command.
+
 ### Commands
 
 | Cmd | Name | Payload | Description |
 |:---|:---|:---|:---|
 | `0x10`, `0x7D`, `0x7E`, `0x3B` | Compatibility initialization commands | None | Acknowledge success, matching firmware before v1.6.1. These are no-ops: no MCU reset, response suppression, or dot-correction update. |
+| `0x11` | `SetTimeout` | Any (nominally `[Timeout]`) | Acknowledged no-op for any Length of at least 1 (status Ok, empty reply). The payload is ignored and not echoed. |
+| `0x3F` | `SetDc` | `[Start] [End] [Skip] [Dc0] [Dc1] [Dc2]` | Acknowledged no-op. No dot-correction update. |
+| `0x82` | `SetLedDirect` | Any (nominally 33 bytes, 11 x RGB) | Acknowledged no-op for any Length of at least 1. Renders nothing. |
+| `0xFD` | `SetBootMode` | Any | Acknowledged no-op for any Length of at least 1. Never enters a bootloader or resets; the board keeps answering. |
 | `0x31` | `SetLedGs8Bit` | `[Idx] [R] [G] [B]` | Set LED `Idx` to color immediately. |
-| `0x32` | `SetLedGs8BitMulti` | `[Start] [Count] [Skip] [R] [G] [B]` | Set a range of LEDs to the same color immediately. |
+| `0x32` | `SetLedGs8BitMulti` | `[Start] [Count] [Skip] [R] [G] [B] [Speed]` | Set a range of LEDs to the same color immediately. `Skip` and `Speed` are ignored, and `Speed` may be omitted (Length 7); the real game sends it (Length 8).<br>`Count` `0x20` means all LEDs; the range is clamped to the 8 button LEDs, and `Start` of 8 or more returns `ParamError`. |
 | `0x33` | `SetLedGs8BitMultiFade` | `[Start] [Count] [Skip] [R] [G] [B] [Speed]` | Fade a range of LEDs to color.<br>**Speed**: `4095 / speed * 8` ticks. |
 | `0x39` | `SetLedFet` | `[Body] [Ext] [Side]` | Control PWM FETs (0-255). |
 | `0x3C` | `SetLedGsUpdate` | None | Apply pending fades and refresh LEDs. |
+
+`Length` is the payload shown plus 1 for `Cmd`. The real game sends
+`SetLedGs8BitMulti` with Length 8. Firmware v1.6.1 and v1.6.2-beta.1 accepted
+only Length 7 for it, so they answer the game's frame with `ParamError` and
+light nothing (v1.6.0 had no Length check); both Lengths are accepted now.
+`SetTimeout`, `SetLedDirect` and `SetBootMode` accept any Length from 1 to 35. A
+frame with a Length above 35 is dropped without a reply. Accepted Length of
+every opcode and its evidence:
+[Runtime recovery](runtime-recovery.md#accepted-length-per-opcode-after-beta1).
 
 `SetLedGs8Bit`, `SetLedGs8BitMulti`, `SetLedGs8BitMultiFade`, and
 `SetLedGsUpdate` enter the button LED `host controlled` state. Read-only board
@@ -238,4 +323,5 @@ WS2812 DMA errors and missing completions are recovered by the LED task. An
 in-flight transfer older than 10 ms is stopped before its DMA buffer is rebuilt;
 the latest requested colors are retransmitted. The error ISR only records the
 fault. Unknown UART commands still return `CommandUnknown`, and recognized
-commands with an incorrect length return `ParamError`.
+commands with a Length outside their accepted range return `ParamError`
+without rendering or taking host control.
