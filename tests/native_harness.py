@@ -104,7 +104,9 @@ class NativeBuilder:
         main.h. Cached by key."""
         if key in self.exes:
             return self.exes[key]
-        tree = self.out / key
+        # Not self.out / key: without the .exe suffix of Windows the executable
+        # below would be that same path, and ld cannot write over a directory.
+        tree = self.out / (key + ".tree")
         for path in (*sources, *headers):
             target = tree / path
             target.parent.mkdir(parents=True, exist_ok=True)
