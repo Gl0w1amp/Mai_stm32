@@ -509,7 +509,7 @@ static void usb_reporter_cdc_service_endpoint(void)
 }
 
 static void usb_reporter_maybe_enqueue_cdc_live(uint8_t debug_flag,
-		uint8_t debug_stream_mode, uint8_t heartbeat_active,
+		uint8_t debug_stream_mode, uint8_t cdc_heartbeat_active,
 		uint8_t touch_scan_enabled, uint8_t benchmark_quiet)
 {
 	input_snapshot_t snapshot;
@@ -521,16 +521,18 @@ static void usb_reporter_maybe_enqueue_cdc_live(uint8_t debug_flag,
 	if ((debug_flag != 0u) || (benchmark_quiet != 0u)) {
 		return;
 	}
-	/* A heartbeat says that some host wants IO mode; it does not say who reads
-	 * the COM port, and it arrives from any transport (the Rust IO DLL sends it
-	 * over vendor HID and never opens the port). {STAT} does say it: a game that
-	 * opened the port itself parses "(.......)" frames there and nothing else.
-	 * Letting the heartbeat pick the frame (every release since v1.3.0 made
-	 * vendor HID a command transport) switched that port to FF 01 frames for as
-	 * long as heartbeats kept coming, and the game lost touch. So the binary
-	 * frame is for a port nobody enabled touch scan on: the CDC IO DLLs, which
-	 * send heartbeats on the port and never {STAT}. */
-	binary_stream = (uint8_t)((heartbeat_active != 0u) &&
+	/* A heartbeat says that some host wants IO mode; on its own it does not say
+	 * who reads the COM port (the Rust IO DLL sends it over vendor HID and never
+	 * opens the port). {STAT} does say it: a game that opened the port itself
+	 * parses "(.......)" frames there and nothing else. Letting the heartbeat
+	 * pick the frame (every release since v1.3.0 made vendor HID a command
+	 * transport) switched that port to FF 01 frames for as long as heartbeats
+	 * kept coming, and the game lost touch. So the binary frame is for a port
+	 * nobody enabled touch scan on AND whose owner heartbeats on it: the CDC IO
+	 * DLLs. A vendor HID heartbeat alone fed FF 01 to a game that had the port
+	 * open but had not sent {STAT} yet: its whole {RSET} {HALT} ratio/sensitivity
+	 * handshake, and again after every {HALT}. */
+	binary_stream = (uint8_t)((cdc_heartbeat_active != 0u) &&
 			(touch_scan_enabled == 0u));
 	if ((binary_stream == 0u) &&
 			((touch_scan_enabled == 0u) ||
@@ -984,8 +986,8 @@ void usb_reporter_reset(void)
 }
 
 void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
-		uint8_t heartbeat_active, uint8_t touch_scan_enabled,
-		uint8_t benchmark_quiet)
+		uint8_t heartbeat_active, uint8_t cdc_heartbeat_active,
+		uint8_t touch_scan_enabled, uint8_t benchmark_quiet)
 {
 	uint8_t bus_reset;
 
@@ -1013,7 +1015,7 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 	}
 
 	usb_reporter_maybe_enqueue_cdc_live(debug_flag, debug_stream_mode,
-			heartbeat_active, touch_scan_enabled, benchmark_quiet);
+			cdc_heartbeat_active, touch_scan_enabled, benchmark_quiet);
 	usb_reporter_maybe_enqueue_custom_buttons(debug_flag, debug_stream_mode);
 	usb_reporter_keyboard_service(heartbeat_active);
 	usb_reporter_touch_service();

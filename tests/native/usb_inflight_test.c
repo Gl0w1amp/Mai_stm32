@@ -310,7 +310,11 @@ static void world_reset(uint32_t t0)
 
 static void service(void)
 {
+#ifdef USB_TEST_HAVE_CDC_HEARTBEAT_ARG
+	usb_reporter_service(0u, 0u, 0u, 0u, 0u, 0u);
+#else
 	usb_reporter_service(0u, 0u, 0u, 0u, 0u);
+#endif
 }
 
 /* Complete everything, advance 1 ms, service - n times. */

@@ -17,6 +17,7 @@ void serial_commands_process_legacy_ascii(const uint8_t *rx_buffer,
 
 void heart_beat_refresh(void);
 uint8_t heart_beat_active(void);
+uint8_t heart_beat_cdc_active(void);
 uint8_t controller_role_normalize(uint8_t role);
 void command_notify_ready_from_isr(void);
 

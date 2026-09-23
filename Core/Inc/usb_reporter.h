@@ -62,9 +62,12 @@ typedef struct {
 
 uint8_t usb_reporter_init(void);
 void usb_reporter_reset(void);
+/* heartbeat_active: a heartbeat from any transport (keyboard mapping).
+ * cdc_heartbeat_active: a heartbeat that came in on the COM port (the binary
+ * CDC live stream). */
 void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
-		uint8_t heartbeat_active, uint8_t touch_scan_enabled,
-		uint8_t benchmark_quiet);
+		uint8_t heartbeat_active, uint8_t cdc_heartbeat_active,
+		uint8_t touch_scan_enabled, uint8_t benchmark_quiet);
 
 uint8_t usb_reporter_cdc_enqueue_high(const uint8_t *buf, uint16_t len);
 uint8_t usb_reporter_cdc_enqueue_high_isr(const uint8_t *buf, uint16_t len);

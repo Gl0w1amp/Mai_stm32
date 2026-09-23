@@ -47,6 +47,13 @@ CDC OUT accepts older command senders and app-jump requests, but command
 responses are routed to Vendor HID IN. CDC IN should be treated as the legacy
 touch/status stream rather than a command response channel.
 
+CDC IN carries the live stream (see
+[Device Reports](communication-commands.md#device-reports-device-host)): Touch
+Scan frames after `{STAT}`, or `AUTO_SCAN` frames for a host that sends
+`HEART_BEAT` on the COM port. A heartbeat over Vendor HID never selects
+`AUTO_SCAN`: the Rust IO DLL sends it there and never opens the COM port, while
+a game may hold that port open.
+
 ## Control Requests Addressed to an Endpoint
 
 `GET_STATUS`, `SET_FEATURE` and `CLEAR_FEATURE(ENDPOINT_HALT)` for an endpoint

@@ -45,6 +45,9 @@ def deadline_module():
     parts.append(function(bench, "uint8_t benchmark_quiet_active(void)"))
     parts += declarations(cmds, "heart_beat_")
     parts.append(re.search(r"typedef struct \{[^{}]*\} serial_command_context_t;", cmds).group(0))
+    # Both heartbeat holds share one latched-deadline helper pair where the
+    # revision has the COM-port hold.
+    parts += [function(cmds, signature) for signature in HOLD_HELPERS if signature in cmds]
     parts += [function(cmds, signature) for signature in (
         "void heart_beat_refresh(void)",
         "uint8_t heart_beat_active(void)",
@@ -52,10 +55,21 @@ def deadline_module():
         "static void handle_serial_cmd_benchmark_event(const serial_command_context_t *ctx)",
         "static void handle_serial_cmd_benchmark_hid_event(const serial_command_context_t *ctx)",
     )]
+    parts += [function(cmds, signature) for signature in CDC_HOLD if signature in cmds]
     return "\n".join(parts)
 
 
-QUIET, HEART_BEAT, HANDLERS = 0, 10, 20
+HOLD_HELPERS = ("static void heart_beat_hold_refresh(volatile uint32_t *deadline_ms,",
+                "static uint8_t heart_beat_hold_active(volatile uint32_t *deadline_ms,")
+CDC_HOLD = ("static void heart_beat_cdc_refresh(void)", "uint8_t heart_beat_cdc_active(void)")
+
+
+def deadline_defines():
+    cmds = source("Core/Src/serial_commands.c")
+    return ("HAVE_HEART_BEAT_CDC",) if all(signature in cmds for signature in CDC_HOLD) else ()
+
+
+QUIET, HEART_BEAT, HANDLERS, HEART_BEAT_CDC = 0, 10, 20, 30
 
 
 class DeadlineWrapTests(unittest.TestCase):
@@ -65,9 +79,18 @@ class DeadlineWrapTests(unittest.TestCase):
         cls.addClassCleanup(cls.builder.cleanup)
 
     def run_case(self, case):
-        exe = self.builder.build("deadline", "deadline_test.c", deadline_module())
+        exe = self.builder.build("deadline", "deadline_test.c", deadline_module(),
+                                 defines=deadline_defines())
         proc = self.builder.run(exe, case)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    # The COM-port heartbeat hold (it alone picks the binary CDC stream) runs
+    # the same seven cases as the any-transport hold. Error on revisions that
+    # have no such hold.
+    def test_com_port_heart_beat_hold_has_the_same_latched_deadline(self):
+        for case in range(7):
+            with self.subTest(case=case):
+                self.run_case(HEART_BEAT_CDC + case)
 
     def test_quiet_never_armed_stays_inactive_over_whole_tick_range(self):
         self.run_case(QUIET + 0)

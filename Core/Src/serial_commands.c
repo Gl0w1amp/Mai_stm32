@@ -61,22 +61,29 @@ extern volatile uint32_t benchmark_event_sequence;
 extern volatile uint8_t benchmark_event_transport;
 extern volatile uint8_t touch_scan_flag;
 
+/* Heartbeat from any transport: suppresses the key mapping. */
 static volatile uint32_t heart_beat_deadline_ms = 0;
 static volatile uint8_t heart_beat_armed = 0;
+/* Heartbeat that came in on the COM port: the only one that picks the binary
+ * CDC live stream, because only the port's owner can send it there. */
+static volatile uint32_t heart_beat_cdc_deadline_ms = 0;
+static volatile uint8_t heart_beat_cdc_armed = 0;
 
-void heart_beat_refresh(void)
+static void heart_beat_hold_refresh(volatile uint32_t *deadline_ms,
+		volatile uint8_t *armed)
 {
 	/* Deadline and latch change together: UsbTx_Task preempts the refreshing
 	 * task, and must never pair armed=1 with the previous deadline or clear
 	 * a latch that was just re-armed. */
 	uint32_t primask = critical_section_enter();
 
-	heart_beat_deadline_ms = HAL_GetTick() + HEART_BEAT_HOLD_MS;
-	heart_beat_armed = 1u;
+	*deadline_ms = HAL_GetTick() + HEART_BEAT_HOLD_MS;
+	*armed = 1u;
 	critical_section_exit(primask);
 }
 
-uint8_t heart_beat_active(void)
+static uint8_t heart_beat_hold_active(volatile uint32_t *deadline_ms,
+		volatile uint8_t *armed)
 {
 	uint8_t active = 0u;
 	uint32_t primask = critical_section_enter();
@@ -85,16 +92,37 @@ uint8_t heart_beat_active(void)
 	 * after the last refresh, which suppressed normal key mapping until the
 	 * tick wrapped. Latch the expiry so a stale deadline is never compared
 	 * again. */
-	if (heart_beat_armed != 0u) {
-		if ((int32_t)(heart_beat_deadline_ms - HAL_GetTick()) > 0) {
+	if (*armed != 0u) {
+		if ((int32_t)(*deadline_ms - HAL_GetTick()) > 0) {
 			active = 1u;
 		} else {
-			heart_beat_armed = 0u;
+			*armed = 0u;
 		}
 	}
 	critical_section_exit(primask);
 
 	return active;
+}
+
+void heart_beat_refresh(void)
+{
+	heart_beat_hold_refresh(&heart_beat_deadline_ms, &heart_beat_armed);
+}
+
+uint8_t heart_beat_active(void)
+{
+	return heart_beat_hold_active(&heart_beat_deadline_ms, &heart_beat_armed);
+}
+
+static void heart_beat_cdc_refresh(void)
+{
+	heart_beat_hold_refresh(&heart_beat_cdc_deadline_ms, &heart_beat_cdc_armed);
+}
+
+uint8_t heart_beat_cdc_active(void)
+{
+	return heart_beat_hold_active(&heart_beat_cdc_deadline_ms,
+			&heart_beat_cdc_armed);
 }
 
 uint8_t controller_role_normalize(uint8_t role)
@@ -706,13 +734,15 @@ static void handle_serial_cmd_heart_beat(const serial_command_context_t *ctx)
 	}
 	/* A heartbeat ON THE COM PORT comes from the program that owns the port,
 	 * and every such host reads the binary FF 01 stream (the CDC IO DLLs; none
-	 * of them sends {STAT}). touch_scan_flag outlives the game that set it:
-	 * closing the port does not clear it, so a CDC IO DLL started after a
-	 * direct-mode session would be fed ASCII touch frames until a reset. A
-	 * heartbeat over vendor HID says nothing about who reads the COM port and
-	 * leaves the flag alone. */
+	 * of them sends {STAT}); it alone refreshes the hold that selects that
+	 * stream. touch_scan_flag outlives the game that set it: closing the port
+	 * does not clear it, so a CDC IO DLL started after a direct-mode session
+	 * would be fed ASCII touch frames until a reset. A heartbeat over vendor
+	 * HID says nothing about who reads the COM port: it leaves the flag and
+	 * the port's stream alone. */
 	if (ctx->transport == SERIAL_COMMAND_TRANSPORT_CDC) {
 		touch_scan_flag = 0u;
+		heart_beat_cdc_refresh();
 	}
 	heart_beat_refresh();
 	return;

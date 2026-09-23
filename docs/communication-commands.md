@@ -103,7 +103,7 @@ System management and information.
 | Cmd  | Name | Payload | Response | Description |
 |:-----|:-----|:--------|:---------|:------------|
 | `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot). |
-| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed and, unless touch scan is enabled (`{STAT}`), CDC carries periodic `AUTO_SCAN` reports (see Device Reports below). |
+| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed. Only a heartbeat sent **on the COM port** refreshes the window that makes CDC carry periodic `AUTO_SCAN` reports (unless touch scan is enabled, `{STAT}`); one over Vendor HID leaves the COM port alone (see Device Reports below). |
 | `0x1A` | `GET_CONTROLLER_ROLE` | None | `FF 1A 03 [role] [pid_L] [pid_H] [CS]` | Read the persisted controller role. `role=1` means 1P, `role=2` means 2P. The returned PID matches the active USB identity. |
 | `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots so USB re-enumerates with the matching PID. |
 | `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode). |
@@ -198,21 +198,36 @@ The device sends touch/status data to the host automatically over CDC based on s
 
 CDC IN carries one live stream at a time, at most one frame every 2 ms:
 
-| `Touch Scan Flag` (`{STAT}`) | Heartbeat active | CDC live stream |
+| `Touch Scan Flag` (`{STAT}`) | Heartbeat on the COM port active | CDC live stream |
 |:---|:---|:---|
 | enabled | no | Touch Scan Frame |
 | enabled | yes | Touch Scan Frame |
 | not enabled | yes | Auto Scan Report |
 | not enabled | no | none |
 
+A heartbeat over Vendor HID does not appear in this table: it never changes
+what the COM port carries.
+
 `{STAT}` decides because it names the reader of the COM port: a game that opened
-the port itself parses Touch Scan Frames and nothing else, while a heartbeat can
-come from any transport (an IO DLL sends it over Vendor HID without ever opening
-the port). Earlier firmware, from v1.3.0 (Vendor HID as a command transport)
-on, let a heartbeat switch the port to Auto Scan Reports even with touch scan
-enabled, and that game lost touch for as long as the heartbeats kept coming. IO
-DLLs that read Auto Scan Reports from the COM port send heartbeats and never
-`{STAT}`, so nothing changes for them.
+the port itself parses Touch Scan Frames and nothing else. A heartbeat names that
+reader only when it comes in on the port itself; the Rust IO DLL sends it over
+Vendor HID without ever opening the port. Two earlier behaviours fed a game Auto
+Scan Reports it cannot parse:
+
+- From v1.3.0 (Vendor HID as a command transport) on, a heartbeat from any
+  transport switched the port to Auto Scan Reports even with touch scan enabled;
+  the game lost touch for as long as the heartbeats kept coming. Fixed in
+  v1.6.2-beta.3.
+- Up to v1.6.2-beta.3, a heartbeat from any transport still selected Auto Scan
+  Reports while touch scan was off. A game that holds the port open next to the
+  Rust IO DLL (buttons and LEDs from the DLL, touch from the port) got binary
+  frames every 2 ms through its whole `{RSET}` / `{HALT}` / ratio / sensitivity
+  handshake before `{STAT}`, and again after every `{HALT}`.
+
+IO DLLs that read Auto Scan Reports from the COM port send heartbeats on that
+port and never `{STAT}`, so nothing changes for them. The 300 ms window the
+firmware opens at start-up as if a heartbeat had come (keys suppressed) no
+longer starts Auto Scan Reports either.
 
 The flag stays set until `{HALT}`, `{RSET}`, any `{L...}` / `{R...}` command, a
 `HEART_BEAT` received **on the COM port**, or a reset; closing the COM port does
@@ -224,8 +239,9 @@ HID leaves the flag alone.
 Both streams are off in debug mode and during a benchmark quiet period.
 
 ### Auto Scan Report (0x01)
-Sent periodically while a heartbeat is active (`HEART_BEAT` within the last
-300 ms) and the `Touch Scan Flag` is not enabled.
+Sent periodically while a heartbeat on the COM port is active (`HEART_BEAT`
+received on CDC OUT within the last 300 ms) and the `Touch Scan Flag` is not
+enabled.
 
 **Frame Size**: 14 bytes
 **Format**:

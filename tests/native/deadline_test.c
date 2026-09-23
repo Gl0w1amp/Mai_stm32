@@ -35,6 +35,10 @@ static void quiet_arm(void) { benchmark_quiet_arm(BENCHMARK_QUIET_PERIOD_MS); }
 static const deadline_timer_t timers[] = {
     {"benchmark_quiet",quiet_arm,benchmark_quiet_active,BENCHMARK_QUIET_PERIOD_MS},
     {"heart_beat",heart_beat_refresh,heart_beat_active,HEART_BEAT_HOLD_MS},
+#ifdef HAVE_HEART_BEAT_CDC
+    /* cases 30..36: the hold refreshed only by a heartbeat on the COM port */
+    {"heart_beat_cdc",heart_beat_cdc_refresh,heart_beat_cdc_active,HEART_BEAT_HOLD_MS},
+#endif
 };
 static const deadline_timer_t *polled;
 static uint8_t polled_result;
@@ -171,6 +175,9 @@ static int handler_case(int test) {
 int main(int argc,char **argv) {
     int test=(argc>1)?atoi(argv[1]):-1,result;
     if(test>=0 && test<20) result=timer_case(&timers[test/10],test%10);
+#ifdef HAVE_HEART_BEAT_CDC
+    else if(test>=30 && test<40) result=timer_case(&timers[2],test%10);
+#endif
     else if(test>=20) result=handler_case(test-20);
     else result=2;
     if(result==2) fprintf(stderr,"unknown case %d\n",test);

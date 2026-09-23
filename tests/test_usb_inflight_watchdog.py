@@ -50,6 +50,8 @@ def feature_defines():
         defines.append("USB_TEST_HAVE_EXPIRED_HELPER")
     if "static volatile uint8_t cdc_in_watchdog_armed" in reporter:
         defines.append("USB_TEST_HAVE_CDC_ARMED_FLAG")
+    if "uint8_t cdc_heartbeat_active" in source(HEADER):
+        defines.append("USB_TEST_HAVE_CDC_HEARTBEAT_ARG")
     return tuple(defines)
 
 

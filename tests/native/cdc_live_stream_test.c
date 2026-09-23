@@ -16,8 +16,9 @@
  *  - the Rust IO DLL sends the same FF 11 every 100 ms over vendor HID and does
  *    not open the COM port at all.
  * The handler is told the transport: a heartbeat on the COM port also clears
- * touch scan (the port's owner reads FF 01 frames), one over vendor HID does
- * not. Heartbeats come over vendor HID here unless a case says otherwise. */
+ * touch scan (the port's owner reads FF 01 frames) and alone selects the FF 01
+ * stream, one over vendor HID does neither. Heartbeats come over vendor HID here
+ * unless a case says otherwise. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -257,6 +258,10 @@ static void world_reset(uint32_t t0)
 	 * the old deadline ahead of them again once the tick is set back to t0. */
 	heart_beat_deadline_ms = t0;
 	(void)heart_beat_active();
+#ifdef HAVE_CDC_HEARTBEAT
+	heart_beat_cdc_deadline_ms = t0;
+	(void)heart_beat_cdc_active();
+#endif
 	(void)usb_reporter_init();
 	usb_reporter_reset();
 	/* Touch on the first and the last channel, buttons in both bytes: every
@@ -308,8 +313,14 @@ static void run(uint32_t ms)
 		if ((hb_period != 0u) && (heart_beat_active() == 0u)) {
 			hb_inactive_passes++;
 		}
+#ifdef HAVE_CDC_HEARTBEAT
+		usb_reporter_service(debug_flag, debug_stream_mode,
+				heart_beat_active(), heart_beat_cdc_active(),
+				touch_scan_flag, benchmark_quiet);
+#else
 		usb_reporter_service(debug_flag, debug_stream_mode,
 				heart_beat_active(), touch_scan_flag, benchmark_quiet);
+#endif
 		tick++;
 	}
 }
@@ -501,9 +512,12 @@ static int case_touch_scan_without_heartbeat_streams_ascii(void)
 	return 0;
 }
 
-/* {HALT} and {RSET} give the port back while heartbeats keep coming, {STAT}
- * takes it again. */
-static int case_halt_hands_the_port_back_to_the_binary_stream(void)
+/* THE SECOND DEFECT. {HALT} and {RSET} end touch scan on a port the game still
+ * holds open. While a vendor-HID heartbeat was active, 0c5a921 and earlier
+ * then put FF 01 frames on that port every 2 ms: the heartbeat's owner never
+ * reads the port, the game does, and it parses "(.......)" only. Now the port
+ * stays quiet until {STAT}. */
+static int case_halt_and_rset_leave_the_port_quiet(void)
 {
 	static const char *const release[2] = {"{HALT}", "{RSET}"};
 	int mark;
@@ -522,8 +536,8 @@ static int case_halt_hands_the_port_back_to_the_binary_stream(void)
 		run(4u);	/* a frame built before the command may still leave */
 		mark = cdc_log_count;
 		run(300u);
-		CHECK(only_kind(mark, F_BINARY) == 0);
-		CHECK(full_rate(mark, 300u) == 0);
+		CHECK(count_kind(mark, F_BINARY) == 0);
+		CHECK(cdc_log_count == mark);
 
 		com_port_writes("{STAT}");
 		run(2u);
@@ -535,7 +549,9 @@ static int case_halt_hands_the_port_back_to_the_binary_stream(void)
 /* Debug mode and the benchmark quiet period silence the live stream whoever
  * asked for it; the RAW_34 stream mode excludes the ASCII stream and leaves
  * the binary one alone. All unchanged, so this case passes on older revisions
- * too - which is why it never looks at the frame kind of "both". */
+ * too - which is why it never looks at the frame kind of "both". The binary
+ * stream's host is a CDC IO DLL (heartbeats on the port), the other heartbeat
+ * one over vendor HID. */
 static int case_stream_gating_is_unchanged(void)
 {
 	enum { HB_ONLY, SCAN_ONLY, BOTH, STATES };
@@ -547,6 +563,7 @@ static int case_stream_gating_is_unchanged(void)
 			CHECK(game_takes_the_port() == 0);
 		}
 		if (state != SCAN_ONLY) {
+			hb_on_com_port = (uint8_t)(state == HB_ONLY);
 			heartbeats_start();
 		}
 		run(50u);
@@ -682,6 +699,7 @@ static int case_binary_stream_keeps_rate_limit_and_live_latest(void)
 	int mark;
 
 	world_reset(1000u);
+	hb_on_com_port = 1u;
 	heartbeats_start();
 	run(40u);
 	cdc_blocked = 1;
@@ -796,6 +814,73 @@ static int case_com_port_heartbeat_reclaims_the_port_after_a_game(void)
 	return 0;
 }
 
+/* THE SECOND DEFECT as a user met it (setup C: the game opens the COM port
+ * itself, the Rust IO DLL is loaded for buttons and LEDs). The DLL is up first
+ * and heartbeats over vendor HID; then the game opens the port and runs its
+ * touch-panel handshake, pacing every ratio/sensitivity command on its echo.
+ * 0c5a921 and earlier streamed FF 01 frames on the port from the first
+ * heartbeat on (frames nobody reads before the game opens the port are flushed
+ * by the in-flight watchdog; the fake port records them all), so the handshake
+ * found binary frames between its echoes. */
+static int case_vendor_heartbeat_never_streams_binary_to_the_game(void)
+{
+	static const char *const handshake[] = {
+		"{RSET}", "{HALT}", "{LAr2}", "{LAk2}", "{LBr2}", "{LBk2}"
+	};
+	int mark;
+
+	world_reset(1000u);
+	heartbeats_start();
+	mark = cdc_log_count;
+	run(500u);
+	CHECK(hb_inactive_passes == 0);
+	CHECK(count_kind(mark, F_BINARY) == 0);
+	CHECK(cdc_log_count == mark);
+
+	mark = cdc_log_count;
+	for (size_t i = 0u; i < sizeof(handshake) / sizeof(handshake[0]); i++) {
+		com_port_writes(handshake[i]);
+		run(20u);
+	}
+	CHECK(count_kind(mark, F_BINARY) == 0);
+	CHECK(count_kind(mark, F_ECHO) == 4);
+	CHECK(cdc_log_count - mark == 4);	/* the echoes and nothing else */
+
+	com_port_writes("{STAT}");
+	run(2u);
+	mark = cdc_log_count;
+	run(500u);
+	CHECK(hb_inactive_passes == 0);
+	CHECK(only_kind(mark, F_ASCII) == 0);
+	CHECK(full_rate(mark, 500u) == 0);
+	return 0;
+}
+
+/* The binary stream follows the heartbeat on the COM port, not any heartbeat:
+ * when only vendor HID heartbeats remain it ends with the COM-port hold, while
+ * the key mapping stays suppressed (that follows any heartbeat, case 8). */
+static int case_binary_stream_follows_the_com_port_heartbeat(void)
+{
+	int mark;
+
+	world_reset(1000u);
+	hb_on_com_port = 1u;
+	heartbeats_start();
+	mark = cdc_log_count;
+	run(500u);
+	CHECK(only_kind(mark, F_BINARY) == 0);
+	CHECK(full_rate(mark, 500u) == 0);
+
+	hb_on_com_port = 0u;
+	run(HEART_BEAT_HOLD_MS + 2u);
+	mark = cdc_log_count;
+	run(500u);
+	CHECK(hb_inactive_passes == 0);
+	CHECK(cdc_log_count == mark);
+	CHECK(kbd_last[0] == 0u);	/* button 0 held, not mapped */
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -804,13 +889,15 @@ int main(int argc, char **argv)
 	case 0: return case_heartbeat_does_not_take_the_port_from_the_game();
 	case 1: return case_heartbeat_without_touch_scan_streams_binary();
 	case 2: return case_touch_scan_without_heartbeat_streams_ascii();
-	case 3: return case_halt_hands_the_port_back_to_the_binary_stream();
+	case 3: return case_halt_and_rset_leave_the_port_quiet();
 	case 4: return case_stream_gating_is_unchanged();
 	case 5: return case_raw34_corner_never_sends_binary_to_the_game();
 	case 6: return case_heartbeat_makes_no_difference_on_a_port_the_game_owns();
 	case 7: return case_binary_stream_keeps_rate_limit_and_live_latest();
 	case 8: return case_heartbeat_still_suppresses_the_key_mapping();
 	case 9: return case_com_port_heartbeat_reclaims_the_port_after_a_game();
+	case 10: return case_vendor_heartbeat_never_streams_binary_to_the_game();
+	case 11: return case_binary_stream_follows_the_com_port_heartbeat();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

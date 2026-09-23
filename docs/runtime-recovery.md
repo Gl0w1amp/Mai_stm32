@@ -568,11 +568,11 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_runtime_recovery.py` | 28 | Touch (16): ambiguity, tie-break, two-state carry and two-content rolling streams, undecided frames kept from the task, hints. WS2812 (6): recovery and counters. LED board (6): replies, no-op opcodes, resync, captured game frames and the `0x32` Lengths |
 | `test_usb_inflight_watchdog.py` | 17 | Complete `usb_reporter.c` against a fake USB device: tick 0, completion races, wrap, counters, the CDC orphan class-BUSY path; source checks for the masked snapshot |
 | `test_usb_reporter_cdc_recovery.py` | 4 | Source-level checks of the CDC stall recovery |
-| `test_deadline_wrap.py` | 18 | Both latched deadlines across 2^31 and 2^32, never-armed, preempted arm |
+| `test_deadline_wrap.py` | 19 | Both latched deadlines across 2^31 and 2^32, never-armed, preempted arm; the COM-port heartbeat hold runs the same seven cases (one test, seven subtests) |
 | `test_led_state_timeout.py` | 11 | Complete `led_state.c` with a fake tick and mutex: host timeout re-armed by `LED_CONFIG` below and above 2^31 ms and across the wrap (8); source checks of the locking contract and the re-arm branch (3) |
 | `test_reset_guard.py` | 27 | Complete `reset_guard.c` against fake RCC/IWDG/DBGMCU across simulated boots (18; the `test_real_chain_*` cases boot with `RCC->CSR` == 0 every time, as behind the bootloader); static wiring of every dead end, task loop and intentional reset (9) |
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
-| `test_cdc_live_stream.py` | 12 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
+| `test_cdc_live_stream.py` | 14 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; only a heartbeat on the COM port selects the binary stream, so a game's handshake and `{HALT}` next to a vendor-HID heartbeat never see `FF 01`; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
 | `test_usb_stack.py` | 18 | Complete AL94 stack (`usbd_conf.c`, core, composite, five classes, HID interfaces) over a fake PCD HAL, enumerated like a host. Goldens (5): configuration, device, string and report descriptors and container ID, 1P and 2P. Layout rules (6): `wTotalLength`, interface count, endpoint numbers 1 to 7, EP2 the only type mix, opened endpoints match the descriptor, PMA buffers aligned, disjoint, clear of the buffer table and inside 1 KiB, the endpoint table in `usb-endpoints.md`. Endpoint requests (7): halt clear completes on every endpoint, halt round trip on `0x02`, class/vendor requests to an endpoint STALL, interface routing unchanged, `SET_FEATURE` / `CLEAR_FEATURE` / `GET_STATUS` for twelve missing endpoints (`0x03` to `0xFF`) are Request Errors when configured and when addressed (the fake HAL counts every endpoint number of 8 or more instead of masking it); a source check that no class acts on a halt clear or an endpoint request, which the composite's own answer to them relies on |
@@ -589,13 +589,16 @@ proves nothing. Measured on this tree:
 |---|---|---|
 | `v1.6.1` | `test_runtime_recovery.py` | 20 of 28 fail, among them the captured game frames ("captured frame 0: 0x32 Length 8") |
 | `v1.6.2-beta.1` | `test_runtime_recovery.py` | 9 of 28 fail: ambiguous count, tie-break lock, two-state carry stream, two-content rolling stream, undecided frames, LED recovery count, no-op opcodes, captured game frames (same message), resync |
-| `v1.6.2-beta.1` | `test_deadline_wrap.py` | 9 of 18 fail |
+| `v1.6.2-beta.1` | `test_deadline_wrap.py` | 9 of the 18 older tests fail; the COM-port hold test fails in all 7 subtests (the hold does not exist there) |
 | `v1.6.2-beta.1` | `test_usb_inflight_watchdog.py` | 7 fail, 2 error, of 17 |
 | `v1.6.2-beta.1` | `test_usb_reporter_cdc_recovery.py` | 1 of 4 fails |
 | `v1.6.2-beta.1` | `test_led_state_timeout.py` | 7 of 11 fail |
 | `v1.6.2-beta.1` | `test_reset_guard.py`, `test_recovery_stats_command.py` | Mostly errors: the module and the handler do not exist there |
 | `v1.6.2-beta.3` | `test_usb_stack.py` | 6 of 18 fail: halt clear (on `0x02` the status stage is queued, then EP0 STALLs), halt round trip, class request to an endpoint, the composite source check (no short-circuit there), and both missing-endpoint cases (with only the core fix reverted these two fail alone; each of the twelve addresses fails on its own, `0x08` and up also reach the HAL as endpoint 8 or more). Goldens and layout rules pass: the descriptors are unchanged |
 | `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
+| `v1.6.2-beta.3` (`0c5a921`) | `test_cdc_live_stream.py` | 3 of 14 fail: the `{HALT}` / `{RSET}` and handshake cases next to a vendor-HID heartbeat, the binary stream following the COM-port heartbeat |
+| `f939b4f~1` | `test_cdc_live_stream.py` | 8 of 14 fail: the three above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
+| `v1.6.2-beta.3` (`0c5a921`) | `test_deadline_wrap.py` | Only the COM-port hold test fails (7 subtests) |
 
 In `test_usb_inflight_watchdog.py` only the tick-0 case fails behaviorally on the
 old source. The old race sat between two loads in one expression and offers no
@@ -706,6 +709,14 @@ before and after every step and keep the raw replies with the notes.
 - [ ] Open and close the CDC COM port (game or terminal) under USBPcap: every
       `CLEAR_FEATURE(ENDPOINT_HALT)` on `0x02` or `0x84` completes, with no STALL
       on EP0. Note whether usbser sends them at all.
+
+**Command transports**
+
+- [ ] Game on COM3 with the Rust IO DLL loaded (setup C): capture COM3 through
+      the game's start-up self-check. Only the `(....)` echoes until `{STAT}`, no
+      `FF 01`; after a `{HALT}` the port stays quiet.
+- [ ] A CDC IO DLL (C v0.1.4, AffineLab C v1.1.0) still reads the `FF 01`
+      stream.
 
 **Deadlines**
 

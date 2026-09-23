@@ -362,8 +362,8 @@ void UsbTx_Task(void const * argument)
 	for(;;){
 		reset_guard_checkin(RESET_GUARD_TASK_USBTX);
 		usb_reporter_service(debug_flag, debug_stream_mode,
-				heart_beat_active(), touch_scan_flag,
-				benchmark_quiet_active());
+				heart_beat_active(), heart_beat_cdc_active(),
+				touch_scan_flag, benchmark_quiet_active());
 		/* Supervisor lives in the highest-priority task so a busy lower task
 		 * cannot delay a feed that every task has already earned. */
 		reset_guard_supervise(HAL_GetTick());
