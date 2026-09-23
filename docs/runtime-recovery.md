@@ -533,8 +533,15 @@ reply by opcode.
   and the board can neither see nor set NumLock without a report-descriptor
   change. Direct-mode users updating from `v1.6.2-beta.3` or earlier must drop
   any `[button]` remap made for the old keys, and a board played as 1P must be
-  on role 1. The release notes must carry the migration list in
+  on role 1. A binding made by hand for `F5`/`F6` stops working: the Select pins
+  now send segatools' Select keys. The release notes must carry the migration
+  list in
   [Keyboard HID](usb-endpoints.md#keyboard-hid).
+- Host software does not all read the function-button byte as the firmware
+  sends it (see [Button Bytes](communication-commands.md#button-bytes)): no
+  released Rust Affine_IO or CurvaMods does, and the C Affine_IO `v0.1.x` gives
+  several credits per Coin press. The firmware cannot fix this; the release
+  notes should name the host versions that decode the byte correctly.
 - The LED-board Length table rests on one public capture recorded against an
   emulator board, not on a capture from this hardware. `0x7B`, `0x7D`, `0x7E` and
   `0xF2` keep a strict Length without capture evidence; none of them renders.
@@ -580,7 +587,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
 | `test_cdc_live_stream.py` | 15 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; only a heartbeat on the COM port selects the binary stream, so a game's handshake and `{HALT}` next to a vendor-HID heartbeat never see `FF 01`; a heartbeat or `{RSET}` / `{HALT}` / `{STAT}` ends debug mode; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
 | `test_command_transport.py` | 20 | Complete `serial_protocol.c`, `usb_reporter.c`, `serial_reports.c` and `serial_commands.c` (every handler, real dispatch) against a fake USB device: replies go back on the transport the command came in on (13 reply paths, per command, whole between binary-stream frames; vendor replies never reach the game's port); the focus stream's JustFloat frames stay whole next to COM-port acks and a full queue; `0x10` / `0x1B` / `0x21` / `0x25` reset at the ack's IN completion plus the 50 ms read grace, never later than the old 100 / 200 ms; `TO_DEBUG_MODE` refused during an IO DLL session or while a game reads the COM port, accepted once the game has gone or when the port's owner asks; debug mode ended by a heartbeat or `{RSET}` / `{HALT}` / `{STAT}`; a late `EXIT_DEBUG_MODE` after that replies ok and leaves the LEDs alone; source checks of the Command_Task loop, the reply router and the removed blind delays |
-| `test_keyboard_keymap.py` | 8 | Complete `usb_reporter.c` with a fake role getter: a 1P board sends the unchanged `W E D C X Z A Q` + `F1 F2 F3 Enter F5 F6` report, a 2P board segatools' 2P numpad keys with the same function keys; under a heartbeat only `Enter` passes on both; a role change between any two reads never mixes the two maps (6, with the unknown-case check); source checks that the role is set before USB starts, changes only on the way to the `0x1B` reset and is read once per report (2) |
+| `test_keyboard_keymap.py` | 10 | Complete `usb_reporter.c` with a fake role getter: a 1P board sends the unchanged `W E D C X Z A Q` + `F1 F2 F3 Enter` bytes, a 2P board segatools' 2P numpad keys with the same function keys; on both boards `PB10` sends `3` (1P Select) and `PB11` keypad `*` (2P Select), both held both usages, never `F5`/`F6`; under a heartbeat only `Enter` passes on both, Select included; a role change between any two reads never mixes the two maps (8, with the unknown-case check); source checks that the role is set before USB starts, changes only on the way to the `0x1B` reset and is read once per report (2) |
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
 | `test_usb_stack.py` | 18 | Complete AL94 stack (`usbd_conf.c`, core, composite, five classes, HID interfaces) over a fake PCD HAL, enumerated like a host. Goldens (5): configuration, device, string and report descriptors and container ID, 1P and 2P. Layout rules (6): `wTotalLength`, interface count, endpoint numbers 1 to 7, EP2 the only type mix, opened endpoints match the descriptor, PMA buffers aligned, disjoint, clear of the buffer table and inside 1 KiB, the endpoint table in `usb-endpoints.md`. Endpoint requests (7): halt clear completes on every endpoint, halt round trip on `0x02`, class/vendor requests to an endpoint STALL, interface routing unchanged, `SET_FEATURE` / `CLEAR_FEATURE` / `GET_STATUS` for twelve missing endpoints (`0x03` to `0xFF`) are Request Errors when configured and when addressed (the fake HAL counts every endpoint number of 8 or more instead of masking it); a source check that no class acts on a halt clear or an endpoint request, which the composite's own answer to them relies on |
@@ -604,7 +611,7 @@ proves nothing. Measured on this tree:
 | `v1.6.2-beta.1` | `test_reset_guard.py`, `test_recovery_stats_command.py` | Mostly errors: the module and the handler do not exist there |
 | `v1.6.2-beta.3` | `test_usb_stack.py` | 6 of 18 fail: halt clear (on `0x02` the status stage is queued, then EP0 STALLs), halt round trip, class request to an endpoint, the composite source check (no short-circuit there), and both missing-endpoint cases (with only the core fix reverted these two fail alone; each of the twelve addresses fails on its own, `0x08` and up also reach the HAL as endpoint 8 or more). Goldens and layout rules pass: the descriptors are unchanged |
 | `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
-| `v1.6.2-beta.3` (`0c5a921`) | `test_keyboard_keymap.py` | 4 of 8 fail: the 2P keys, the 2P map after a heartbeat hold, the role-change case and the one-read source check. The 1P cases pass: that report must not change |
+| `v1.6.2-beta.3` (`0c5a921`) | `test_keyboard_keymap.py` | 6 of 10 fail: the 2P keys, the 2P map after a heartbeat hold, the role-change case, both Select cases (`F5` on `PB10`) and the one-read source check. The 1P ring and `F1 F2 F3 Enter` case and the 1P heartbeat case pass: those bytes must not change |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_cdc_live_stream.py` | 4 of 15 fail: the `{HALT}` / `{RSET}` and handshake cases next to a vendor-HID heartbeat, the binary stream following the COM-port heartbeat, the debug-mode exit |
 | `f939b4f~1` | `test_cdc_live_stream.py` | 9 of 15 fail: the four above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_command_transport.py` | 12 of 20 fail: the 11 marked PRE-FIX FAIL (reply routing 3, focus frames 1, ack wait 2, debug guard 5) and the source check for the blind delays. With only the one-packet focus frame reverted, the focus case fails alone (an ack between floats and tail; without the early acks, a dropped tail after 7 frames); with only the guarded `EXIT_DEBUG_MODE` reverted, the late-exit case fails alone |
@@ -750,6 +757,9 @@ before and after every step and keep the raw replies with the notes.
       reaches segatools' default 2P binding. With NumLock off: note that the
       ring buttons are dead and what the navigation keys do to the game window.
       A 1P board sends the same ring and test/service/coin/card keys as before.
+- [ ] Direct mode, each board: `PB10` is Select for player 1 and `PB11` for
+      player 2 in the game, with NumLock on and off (keypad `*` does not depend
+      on it). With an IO DLL running, neither key reaches the PC.
 
 **Deadlines**
 

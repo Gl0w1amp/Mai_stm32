@@ -154,7 +154,7 @@ System management and information.
 | `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot) once the ack has left, see [Reset timing](#reset-timing). |
 | `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed (only `Enter` for card scan passes, see [Keyboard HID](usb-endpoints.md#keyboard-hid)) and `TO_DEBUG_MODE` is refused; it also ends debug mode. Only a heartbeat sent **on the COM port** refreshes the window that makes CDC carry periodic `AUTO_SCAN` reports (unless touch scan is enabled, `{STAT}`); one over Vendor HID leaves the COM port alone (see Device Reports below). |
 | `0x1A` | `GET_CONTROLLER_ROLE` | None | `FF 1A 03 [role] [pid_L] [pid_H] [CS]` | Read the persisted controller role. `role=1` means 1P, `role=2` means 2P. The returned PID matches the active USB identity. |
-| `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots, once the ack has left, so USB re-enumerates with the matching PID. The keyboard HID's ring keys follow the role: segatools' 1P keys or its 2P numpad keys; the function keys are the same on both (see [Keyboard HID](usb-endpoints.md#keyboard-hid)). |
+| `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots, once the ack has left, so USB re-enumerates with the matching PID. The keyboard HID's ring keys follow the role: segatools' 1P keys or its 2P numpad keys; the function and Select keys are the same on both (see [Keyboard HID](usb-endpoints.md#keyboard-hid)). |
 | `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode) once the ack has left. |
 | `0x25` | `JUMP_TO_BOOTLOADER` | None | `FF 25 01 01 [CS]` | Reboot into the Affine bootloader once the ack has left (`boot_test.py --app-jump`, the Universals Hub). |
 | `0xF0` | `GET_BOARD_INFO` | None | `FF F0 [Len] [VerLen] [Ver...] [NameLen] [Name...] [UIDLen] [UID...] [CS]` | Get firmware version, board name, and MCU UID. |
@@ -187,6 +187,7 @@ had left or not.
 | `0x18` | `GET_CAPSENSE_UART_STATS` | Empty or `01` | `FF 18 23 [...] [CS]` | Read PSoC/capsense UART parser counters. Payload `01` resets counters before reading. |
 | `0x19` | `GET_USB_CDC_STATS` | Empty or `01` | `FF 19 38 [...] [CS]` | Read CDC TX queue and retry counters. Payload `01` resets counters before reading. |
 | `0x26` | `GET_CAPSENSE_DEBUG_STATS` | Empty or `01` | `FF 26 14 [...] [CS]` | Read debug stream enqueue counters. Payload `01` resets counters before reading. |
+| `0x28` | `GET_LIVE_STATE` | None | `FF 28 0A [Btn0_L] [Btn0_H] [Btn1] [Touch0..6] [CS]` | Read the buttons and the touch bits once, in the layout of the [Auto Scan Report](#auto-scan-report-0x01); the button bits are in [Button Bytes](#button-bytes). A request with a payload is ignored. Not to be confused with the Touch Scan Frame, whose start byte is also `0x28`. |
 | `0x29` | `GET_TOUCH_HID_STATS` | Empty or `01` | `FF 29 30 [...] [CS]` | Read dedicated Touch HID frame/part/drop counters. Payload `01` resets counters before reading. See [Touch HID Protocol](touch-hid-protocol.md). |
 | `0x2C` | `GET_RECOVERY_STATS` | None | `FF 2C 31 [49 bytes] [CS]` | Read-only. Reset-guard fault record plus the capsense, WS2812 and USB in-flight-watchdog recovery counters. There is no reset form: a request with any payload is ignored without a reply. See [GET_RECOVERY_STATS (0x2C)](#get_recovery_stats-0x2c). |
 
@@ -314,10 +315,77 @@ enabled.
 **Format**:
 `FF 01 0A [Btn0_L] [Btn0_H] [Btn1] [Touch0] ... [Touch6] [CS]`
 
-- **Btn0_L**: `button_status[0] & 0x0F`
-- **Btn0_H**: `button_status[0] & 0xF0`
-- **Btn1**: `button_status[1]`
+- **Btn0_L**: `button_status[0] & 0x0F` (ring buttons 1-4)
+- **Btn0_H**: `button_status[0] & 0xF0` (ring buttons 5-8)
+- **Btn1**: `button_status[1]`, the function buttons (see [Button Bytes](#button-bytes))
 - **Touch0..6**: 7 bytes containing 34 touch sensor bits (packed 5 bits per byte).
+
+`GET_LIVE_STATE` (`0x28`) answers with the same frame once, `0x28` in place of
+`0x01`.
+
+### Button Bytes
+
+Three reports carry the raw buttons, all as the same two bytes read from the
+pins (`Core/Src/button.c`): bytes 0 and 1 of the Custom HID input report (MI_01;
+buffer offsets 1 and 2 in a Windows read, behind the report ID byte), and
+`Btn0_L`/`Btn0_H` plus `Btn1` (frame bytes 3 to 5) of the Auto Scan Report and
+the `GET_LIVE_STATE` reply. A bit is 1 while its button is held.
+
+Byte 0 (`button_bits[0]`): bit n is ring button n + 1, on `PA0` to `PA7`.
+
+Byte 1 (`button_bits[1]`), the function buttons:
+
+| Bit | Mask | Pin | Button | Keyboard HID key (direct mode) | An IO DLL reports it as |
+|:--|:--|:--|:--|:--|:--|
+| 0 | `0x01` | `PC4` | Test | `F1` | `opbtn` TEST `0x01` |
+| 1 | `0x02` | `PB0` | Service | `F2` | `opbtn` SERVICE `0x02` |
+| 2 | `0x04` | `PB1` | Coin | `F3` | `opbtn` COIN `0x04` |
+| 3 | `0x08` | `PB2` | Card scan | `Enter`, also while an IO DLL heartbeats | nothing, see below |
+| 4 | `0x10` | `PB10` | 1P SELECT | `3` | player 1 `gamebtn` SELECT `0x100` |
+| 5 | `0x20` | `PB11` | 2P SELECT | Keypad `*` | player 2 `gamebtn` SELECT `0x100` |
+| 6-7 | | | always 0 | | |
+
+`opbtn` and `gamebtn` are segatools' `mai2io` API (`games/mai2io/mai2io.h`);
+the keys are its defaults, see [Keyboard HID](usb-endpoints.md#keyboard-hid).
+
+- Test, service and coin exist once per cabinet: an IO DLL takes them from
+  either board.
+- The pin decides the player, not the board's controller role: bit 4 from any
+  board is player 1's Select, bit 5 from any board player 2's. With the
+  standard wiring the 1P board has its Select on `PB10` and the 2P board on
+  `PB11`; a board wired with both gives each player their Select.
+- IO DLLs must not decode bit 3. The keyboard HID sends `Enter` for it even
+  during an IO DLL session, and segatools' `aimeio` scans the card on that key
+  (`[aime] scan`); a DLL that decodes the bit as well adds a second input to
+  every scan.
+
+!!! warning "Host software that decodes byte 1 differently"
+    IO DLLs from Af_mai `6a4d43b` (2025-12-20) through the Rust Affine_IO
+    `v1.2.0-rc.1` decode byte 1 shifted by one: bit 0 Select, bit 1 Test,
+    bit 2 Service, bit 3 Coin, bits 4 and 5 ignored. With them Test acts as
+    Select, Service as Test, Coin as Service, a card scan also inserts a coin,
+    and the Select buttons do nothing. No Rust Affine_IO release decodes the
+    layout above yet: the fix is unreleased, on its branch
+    `fix/mai2-function-buttons`.
+
+    CurvaMods `0.1.3` reads the Custom HID itself and adds what it reads to the
+    game's input. It uses the same shifted order, Select from each player's own
+    board only. Next to anything that reads byte 1 as above (the keyboard HID
+    in direct mode, or a fixed IO DLL) Test, Service and Coin then each give
+    two inputs: Test also presses that board's player's Select, Service also
+    Test, Coin also Service. CurvaMods has to be fixed in the same release as
+    the Rust Affine_IO.
+
+    The firmware has sent the layout above since the first G431 firmware
+    (`992fe72`), and the IO DLL paired with it, the C Affine_IO `v0.1.x`,
+    decodes it that way with two differences:
+
+    - It reads bit 4 only from the 1P board and bit 5 only from the 2P board
+      (told apart by USB PID). With the standard wiring the result is the same;
+      a Select wired to the other board's pin does nothing.
+    - It passes Coin on as a level. segatools counts one coin on every poll that
+      reports Coin, so one press gives several credits. The Rust Affine_IO and
+      segatools' own `mai2io` report Coin for one poll per press.
 
 ### Touch Scan Frame (0x28)
 Sent periodically while the `Touch Scan Flag` is enabled (via `{STAT}`), with or
@@ -350,7 +418,8 @@ host should parse the first valid `0xFF` frame and ignore trailing zero padding.
 
 The normal 24-byte Custom HID input report is laid out as follows:
 
-- bytes `0..1`: button bitmap
+- bytes `0..1`: button bitmap, ring buttons then function buttons (see
+  [Button Bytes](#button-bytes))
 - bytes `2..3`: little-endian sequence number
 - bytes `4..8`: 34-channel touch bitmap
 - bytes `9..23`: reserved

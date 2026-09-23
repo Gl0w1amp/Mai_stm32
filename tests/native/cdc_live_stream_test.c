@@ -103,7 +103,9 @@ typedef struct { uint8_t dev_state; } USBD_HandleTypeDef;
 USBD_HandleTypeDef hUsbDevice;
 /* The 1P key map. Firmware up to v1.6.2-beta.3 reads it from this global
  * (button.c); later firmware has its own per-role table and asks for the role
- * that picked the USB PID, which is 1P here. */
+ * that picked the USB PID, which is 1P here. Slots 12/13 are that old table's
+ * F5/F6 (now the Select keys); this fixture compares slots 0, 2, 8 and 11 only,
+ * which every version maps alike. */
 static const uint8_t keymap_1p[14] = {
 	0x1A, 0x08, 0x07, 0x06, 0x1B, 0x1D, 0x04, 0x14, 0x3A, 0x3B, 0x3C, 0x28, 0x3E, 0x3F
 };

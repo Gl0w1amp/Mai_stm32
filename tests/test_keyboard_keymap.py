@@ -1,22 +1,27 @@
-"""Keyboard HID key map per controller role: a 2P board must press 2P keys.
+"""Keyboard HID key map per controller role: a 2P board must press 2P keys,
+and the Select pins must press segatools' Select keys.
 
 No target hardware or flashing. tests/native/keyboard_keymap_test.c runs the
 complete usb_reporter.c against a fake USB device that records every report
 submitted to the keyboard endpoint, with the role supplied by a fake
 USBD_GetControllerRole() (the role that picked PID 52A5/52A6).
 
-The defect: the keyboard HID - the only button path in direct mode, where the
+The defects: the keyboard HID - the only button path in direct mode, where the
 game runs segatools' built-in mai2io/aimeio and no IO DLL - had one fixed map,
 segatools' 1P default W E D C X Z A Q. A board set to 2P (SET_CONTROLLER_ROLE,
 PID 52A6) still pressed those keys, so both boards played 1P. segatools' 2P
-default is numpad 8 9 6 3 2 1 4 7 (games/mai2io/config.c). The function keys
-F1 F2 F3 Enter ([io4] test/service/coin, [aime] scan) exist once per cabinet
-and stay shared; F5/F6 are read by nothing in segatools and stay as they were.
+default is numpad 8 9 6 3 2 1 4 7 (games/mai2io/config.c). And the Select pins
+PB10/PB11 (button_bits[1] bits 4/5) pressed F5/F6, which nothing in segatools
+reads, so direct mode had no Select. The pin names the input, not the board:
+PB10 is player 1's SELECT (p1Btn9 '3'), PB11 player 2's (p2Btn9 keypad '*'),
+on either board. The function keys F1 F2 F3 Enter ([io4] test/service/coin,
+[aime] scan) exist once per cabinet and stay shared.
 
 FW_TEST_REV=<git rev> runs the same fixture against a committed revision; for
 revisions whose button.c still defines keyboard_sheet the runner splices that
 table in. On a pre-fix revision exactly the cases marked PRE-FIX FAIL must fail;
-the 1P cases pin the report that has to stay byte-identical.
+the 1P cases pin the ring and F1 F2 F3 Enter bytes that have to stay
+byte-identical.
 """
 import re
 import unittest
@@ -59,7 +64,7 @@ class KeyboardKeymapTests(unittest.TestCase):
         proc = self.builder.run(exe, case)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_1p_report_is_byte_identical_to_the_segatools_1p_default(self):
+    def test_1p_rings_and_function_keys_are_byte_identical(self):
         self.run_case(0)
 
     # PRE-FIX FAIL
@@ -77,6 +82,14 @@ class KeyboardKeymapTests(unittest.TestCase):
     # PRE-FIX FAIL
     def test_role_change_never_mixes_the_two_maps(self):
         self.run_case(4)
+
+    # PRE-FIX FAIL (PB10/PB11 sent F5/F6)
+    def test_1p_board_select_pins_send_1p_3_and_2p_keypad_star(self):
+        self.run_case(5)
+
+    # PRE-FIX FAIL (PB10/PB11 sent F5/F6)
+    def test_2p_board_select_pins_send_1p_3_and_2p_keypad_star(self):
+        self.run_case(6)
 
     def test_fixture_rejects_an_unknown_case(self):
         self.run_case(0)  # builds (or reuses) the fixture

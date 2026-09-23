@@ -718,8 +718,8 @@ static void usb_reporter_maybe_enqueue_custom_buttons(uint8_t debug_flag,
 	}
 }
 
-/* Keyboard HID usages per controller role, one slot per button: 8 ring buttons
- * (button_bits[0]), then 6 function buttons (button_bits[1]). They are the
+/* Keyboard HID usages per controller role, one slot per button: the 8 ring
+ * buttons (button_bits[0]), then button_bits[1] bits 0-5. The keys are the
  * defaults of segatools' built-in mai2io/aimeio, so a board works in direct
  * mode (no IO DLL) without a [button] section in segatools.ini:
  *  - 1P rings W E D C X Z A Q (p1Btn1-8);
@@ -727,14 +727,20 @@ static void usb_reporter_maybe_enqueue_custom_buttons(uint8_t debug_flag,
  *    v1.6.2-beta.3 a 2P board sent the 1P keys. Windows turns keypad usages
  *    into VK_NUMPADx only while NumLock is on; with it off they arrive as
  *    arrows/Home/End/PgUp/PgDn and mai2io sees no button;
- *  - F1 F2 F3 Enter F5 F6 on both boards: test/service/coin ([io4]) and card
- *    scan ([aime] scan) exist once per cabinet in segatools, so there is no
- *    2P key to send, and nothing in segatools reads F5/F6.
- * Row 0 is byte-identical to the single map (button.c keyboard_sheet) that
- * every board sent before. */
+ *  - slots 8-13 are the same on both boards, because there the pin, not the
+ *    board, names the input (the button_bits[1] contract in
+ *    docs/communication-commands.md). PC4 F1, PB0 F2, PB1 F3 and PB2 Enter:
+ *    test/service/coin ([io4]) and card scan ([aime] scan) exist once per
+ *    cabinet. PB10 is 1P SELECT '3' (usage 0x20, p1Btn9) and PB11 2P SELECT
+ *    keypad '*' (usage 0x55 -> scan code 0x37 -> VK_MULTIPLY, p2Btn9 since
+ *    segatools b923320; not one of the keys NumLock translates), so a board
+ *    wired with both Selects gives each player theirs. Up to v1.6.2-beta.3
+ *    PB10/PB11 sent F5/F6, which nothing in segatools reads.
+ * The ring keys and F1 F2 F3 Enter of row 0 are the bytes every board sent
+ * before (button.c keyboard_sheet). */
 static const uint8_t keyboard_keymap[2][USB_REPORTER_KEYBOARD_REPORT_SIZE] = {
-	{ 0x1A,0x08,0x07,0x06,0x1B,0x1D,0x04,0x14,0x3A,0x3B,0x3C,0x28,0x3E,0x3F },
-	{ 0x60,0x61,0x5E,0x5B,0x5A,0x59,0x5C,0x5F,0x3A,0x3B,0x3C,0x28,0x3E,0x3F }
+	{ 0x1A,0x08,0x07,0x06,0x1B,0x1D,0x04,0x14,0x3A,0x3B,0x3C,0x28,0x20,0x55 },
+	{ 0x60,0x61,0x5E,0x5B,0x5A,0x59,0x5C,0x5F,0x3A,0x3B,0x3C,0x28,0x20,0x55 }
 };
 
 static void usb_reporter_build_keyboard_report(const input_snapshot_t *snapshot,

@@ -25,7 +25,7 @@ Mouse, audio, MSC, DFU, and printer classes are disabled in this firmware.
 |:--|:--|:--|:--|:--|:--|
 | `0x00` / `0x80` | OUT / IN | Control EP0 | Control | 64 bytes | USB enumeration, descriptors, and class control requests |
 | `0x81` | IN | Keyboard HID | Interrupt | 14-byte report | Keyboard/button emulation reports, ring keys per controller role (see [Keyboard HID](#keyboard-hid)) |
-| `0x82` | IN | Custom HID | Interrupt | 24-byte firmware payload, 25-byte host input report | Button bitmap, sequence, piggybacked 34-channel touch bitmap, and benchmark reports; usage page `0xFFCA`, usage `0x0001` |
+| `0x82` | IN | Custom HID | Interrupt | 24-byte firmware payload, 25-byte host input report | Button bitmap (per bit in [Button Bytes](communication-commands.md#button-bytes)), sequence, piggybacked 34-channel touch bitmap, and benchmark reports; usage page `0xFFCA`, usage `0x0001` |
 | `0x83` | IN | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Responses to commands received on `0x01`, usage page `0xFFCA`, usage `0x0002` |
 | `0x01` | OUT | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Host command input, usage page `0xFFCA`, usage `0x0002` |
 | `0x84` | IN | CDC ACM Data | Bulk | 64 bytes | Live touch stream, legacy ASCII echoes, and responses to commands received on `0x02` |
@@ -84,21 +84,40 @@ reboots the board.
 | Slot | Button | 1P board key | 2P board key | segatools setting |
 |:--|:--|:--|:--|:--|
 | 0-7 | Ring buttons 1-8 (`button_bits[0]` bits 0-7) | `W E D C X Z A Q` (usages `1A 08 07 06 1B 1D 04 14`) | Keypad `8 9 6 3 2 1 4 7` (usages `60 61 5E 5B 5A 59 5C 5F`) | `[button] p1Btn1`-`8` / `p2Btn1`-`8` |
-| 8 | `button_bits[1]` bit 0 | `F1` (`3A`) | `F1` | `[io4] test` |
-| 9 | `button_bits[1]` bit 1 | `F2` (`3B`) | `F2` | `[io4] service` |
-| 10 | `button_bits[1]` bit 2 | `F3` (`3C`) | `F3` | `[io4] coin` |
-| 11 | `button_bits[1]` bit 3 | `Enter` (`28`) | `Enter` | `[aime] scan` |
-| 12 | `button_bits[1]` bit 4 | `F5` (`3E`) | `F5` | not read |
-| 13 | `button_bits[1]` bit 5 | `F6` (`3F`) | `F6` | not read |
+| 8 | `button_bits[1]` bit 0, `PC4` Test | `F1` (`3A`) | `F1` | `[io4] test` |
+| 9 | `button_bits[1]` bit 1, `PB0` Service | `F2` (`3B`) | `F2` | `[io4] service` |
+| 10 | `button_bits[1]` bit 2, `PB1` Coin | `F3` (`3C`) | `F3` | `[io4] coin` |
+| 11 | `button_bits[1]` bit 3, `PB2` card scan | `Enter` (`28`) | `Enter` | `[aime] scan` |
+| 12 | `button_bits[1]` bit 4, `PB10` 1P SELECT | `3` (`20`) | `3` | `[button] p1Btn9` |
+| 13 | `button_bits[1]` bit 5, `PB11` 2P SELECT | Keypad `*` (`55`) | Keypad `*` | `[button] p2Btn9` |
 
-- Test, service, coin and card scan exist only once per cabinet in segatools,
-  so both boards send the same function keys. No key is sent for segatools'
-  Select button (`p1Btn9` = `3`, `p2Btn9` = keypad `*`).
-- Firmware up to v1.6.2-beta.3 sent the 1P keys from a 2P board too. The 1P
-  report is unchanged.
+- Slots 8-13 are the same on both boards, because the pin, not the board, names
+  the input (see [Button Bytes](communication-commands.md#button-bytes)). Test,
+  service, coin and card scan exist only once per cabinet in segatools. `PB10`
+  is player 1's Select and `PB11` player 2's on either board, so a board wired
+  with both Selects gives each player theirs.
+- `3` is the digit key of the main row (usage `20`, `VK` `'3'`), not Keypad `3`
+  (2P ring button 4). On a PC keyboard it sits next to the 1P ring and touch
+  keys, but that is only its name: it is segatools' own `p1Btn9` default, as
+  keypad `*` (`VK_MULTIPLY`, `0x6A`) is for `p2Btn9`.
+- segatools before `b923320` (2026-01-13) defaults `p2Btn9` to `0x54` (`T`),
+  so the 2P Select needs `p2Btn9=0x6A` in `[button]` there.
+- Keypad `*` does not depend on NumLock, unlike the 2P ring keys. Windows
+  turns usage `55` into scan code `37` ([USB HID to PS/2 Scan Code Translation
+  Table](https://download.microsoft.com/download/1/6/1/161ba512-40e2-4cc9-843a-923143f3456c/translate.pdf)),
+  which the Windows SDK's `kbd.h` maps to `VK_MULTIPLY` (`T37 _EQ(MULTIPLY)`,
+  for the PC/AT keyboard types and the Japanese and Korean ones alike). NumLock
+  translates only the keypad digits and `.` (scan codes `47` to `53` without
+  `-` and `+`), the keys the layouts flag `KBDNUMPAD`. The US layout
+  flags `37` `KBDMULTIVK` instead ("numpad_* + Shift/Alt -> SnapShot"), so
+  Shift or Alt held on another keyboard may turn it into Print Screen; the board
+  sends no modifier keys.
+- Firmware up to v1.6.2-beta.3 sent the 1P keys from a 2P board too, and `F5`
+  / `F6` (`3E` / `3F`) for the Select pins, which segatools does not read. The
+  1P ring keys and `F1 F2 F3 Enter` are unchanged.
 - While a `HEART_BEAT` (`0x11`) hold is open (an IO DLL is running) only slot
   11, `Enter` for card scan, is sent, on both boards. The IO DLL delivers
-  everything else.
+  everything else, Select included.
 
 !!! note "A 2P board needs NumLock on"
     Windows reports the keypad usages as `VK_NUMPAD8` and so on only while
@@ -112,8 +131,17 @@ reboots the board.
     is frozen.
 
 !!! warning "Updating from v1.6.2-beta.3 or earlier (direct mode)"
-    Only 2P boards change. For release notes:
+    The ring keys change only on 2P boards; both boards gain Select. For
+    release notes:
 
+    - Select works in direct mode: `PB10` sends `3` (1P Select) and `PB11`
+      keypad `*` (2P Select), on either board, which segatools reads by default
+      (older than `b923320`: set `p2Btn9=0x6A`, see above). Up to
+      v1.6.2-beta.3 these pins sent `F5` and `F6`. A binding someone set to
+      `F5` (`0x74`) or `F6` (`0x75`) by hand no longer gets a press.
+    - Wire a 2P board's Select to `PB11`. `PB10` is player 1's Select on
+      either board, so a 2P board wired like a 1P board now presses player 1's
+      Select (so does the fixed Rust Affine_IO; the C `v0.1.x` DLL ignores it).
     - A 2P board sends the keypad keys above, which need NumLock on.
     - Delete any `[button] p2Btn1`-`p2Btn8` (or `p1Btn`) remap that was added to
       make the old keys work, for example `p2Btn1`-`8` = `0x57 0x45 0x44 0x43

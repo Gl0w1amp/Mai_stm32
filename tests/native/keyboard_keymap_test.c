@@ -1,6 +1,6 @@
 /* Host-native fixture for the keyboard HID report of usb_reporter.c: which keys
- * a 1P and a 2P board press, with and without an IO DLL's heartbeat. No target
- * hardware is involved.
+ * a 1P and a 2P board press, Select included, with and without an IO DLL's
+ * heartbeat. No target hardware is involved.
  *
  * The complete usb_reporter.c is spliced in below and driven the way UsbTx_Task
  * drives it, one usb_reporter_service() pass per millisecond, against a fake
@@ -204,11 +204,25 @@ static const uint8_t rings_2p[8] = {
 	0x60, 0x61, 0x5E, 0x5B,	/* Keypad 8 and Up, 9 and PageUp, 6 and Right, 3 and PageDn */
 	0x5A, 0x59, 0x5C, 0x5F	/* Keypad 2 and Down, 1 and End, 4 and Left, 7 and Home */
 };
-/* button_bits[1], the same on both boards: [io4] test/service/coin = F1/F2/F3
- * and [aime] scan = Enter exist once per cabinet; F5/F6 are read by nothing. */
+/* button_bits[1] bits 0-5, the same on both boards: the pin names the input,
+ * not the board. [io4] test/service/coin = F1/F2/F3 and [aime] scan = Enter
+ * exist once per cabinet; PB10 is player 1's SELECT (p1Btn9 = '3') and PB11
+ * player 2's (p2Btn9 = VK_MULTIPLY, Keypad *, scan code 0x37), whichever
+ * board they are wired to. */
+#define SELECT_1P_KEY 0x20u		/* Keyboard 3 and # */
+#define SELECT_2P_KEY 0x55u		/* Keypad * */
 static const uint8_t function_keys[6] = {
-	0x3A, 0x3B, 0x3C, 0x28, 0x3E, 0x3F	/* F1 F2 F3 Enter F5 F6 */
+	0x3A, 0x3B, 0x3C, 0x28,	/* F1 F2 F3 Enter */
+	SELECT_1P_KEY, SELECT_2P_KEY
 };
+#define FUNCTION_BITS 0x0Fu		/* bits 0-3: keys every release sent */
+#define SELECT_1P_BIT 0x10u		/* bit 4, PB10 */
+#define SELECT_2P_BIT 0x20u		/* bit 5, PB11 */
+#define SELECT_1P_SLOT 12
+#define SELECT_2P_SLOT 13
+/* What firmware up to v1.6.2-beta.3 sent for bits 4 and 5; nothing reads it. */
+#define OLD_F5 0x3Eu
+#define OLD_F6 0x3Fu
 #define ENTER_SLOT 11
 #define ENTER_BIT 0x08u			/* button_bits[1] bit 3 */
 
@@ -279,7 +293,9 @@ static void expected(const uint8_t rings[8], uint8_t bits0, uint8_t bits1, uint8
 	}
 }
 
-/* Every button alone, all of them together, and the release. */
+/* Every ring button and button_bits[1] bits 0-3 alone, all of them together,
+ * and the release. Bits 4 and 5 (Select) have cases of their own, so that the
+ * keys every release sent stay checkable on a pre-fix revision. */
 static int check_role_map(const uint8_t rings[8])
 {
 	static const uint8_t none[14] = {0};
@@ -291,32 +307,33 @@ static int check_role_map(const uint8_t rings[8])
 		expected(rings, (uint8_t)(1u << i), 0u, want);
 		CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
 	}
-	for (int i = 0; i < 6; i++) {
+	for (int i = 0; i < 4; i++) {
 		got = press(0u, (uint8_t)(1u << i));
 		expected(rings, 0u, (uint8_t)(1u << i), want);
 		CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
 	}
-	got = press(0xFFu, 0x3Fu);
-	expected(rings, 0xFFu, 0x3Fu, want);
+	got = press(0xFFu, FUNCTION_BITS);
+	expected(rings, 0xFFu, FUNCTION_BITS, want);
 	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
 	got = press(0u, 0u);
 	CHECK((got != NULL) && (memcmp(got, none, 14u) == 0));
 	return 0;
 }
 
-/* 1P, no IO DLL: byte for byte the report every earlier release sent. Any role
- * value but 2 is 1P, as the getter's normalisation promises. */
+/* 1P, no IO DLL: the rings and F1 F2 F3 Enter byte for byte as every earlier
+ * release sent them. Any role value but 2 is 1P, as the getter's normalisation
+ * promises. */
 static int case_1p_sends_the_segatools_1p_keys(void)
 {
 	static const uint8_t v162_all[14] = {
-		0x1A, 0x08, 0x07, 0x06, 0x1B, 0x1D, 0x04, 0x14, 0x3A, 0x3B, 0x3C, 0x28, 0x3E, 0x3F
+		0x1A, 0x08, 0x07, 0x06, 0x1B, 0x1D, 0x04, 0x14, 0x3A, 0x3B, 0x3C, 0x28, 0x00, 0x00
 	};
 	const uint8_t roles[3] = {1u, 0u, 0xFFu};
 
 	for (int r = 0; r < 3; r++) {
 		world_reset(roles[r]);
 		CHECK(check_role_map(rings_1p) == 0);
-		CHECK(memcmp(press(0xFFu, 0x3Fu), v162_all, 14u) == 0);
+		CHECK(memcmp(press(0xFFu, FUNCTION_BITS), v162_all, 14u) == 0);
 	}
 	return 0;
 }
@@ -325,12 +342,12 @@ static int case_1p_sends_the_segatools_1p_keys(void)
 static int case_2p_sends_the_segatools_2p_keys(void)
 {
 	static const uint8_t all_2p[14] = {
-		0x60, 0x61, 0x5E, 0x5B, 0x5A, 0x59, 0x5C, 0x5F, 0x3A, 0x3B, 0x3C, 0x28, 0x3E, 0x3F
+		0x60, 0x61, 0x5E, 0x5B, 0x5A, 0x59, 0x5C, 0x5F, 0x3A, 0x3B, 0x3C, 0x28, 0x00, 0x00
 	};
 
 	world_reset(2u);
 	CHECK(check_role_map(rings_2p) == 0);
-	CHECK(memcmp(press(0xFFu, 0x3Fu), all_2p, 14u) == 0);
+	CHECK(memcmp(press(0xFFu, FUNCTION_BITS), all_2p, 14u) == 0);
 	/* Not a single 1P ring key, whatever is held. */
 	for (int s = 0; s < kbd_sends; s++) {
 		for (int k = 0; k < 14; k++) {
@@ -341,20 +358,73 @@ static int case_2p_sends_the_segatools_2p_keys(void)
 }
 
 /* An IO DLL's heartbeat suppresses the key map on both boards; only the card
- * scan key passes, and it is the shared Enter on a 2P board too. */
+ * scan key passes, and it is the shared Enter on a 2P board too. The Select
+ * keys are suppressed with the rest: the DLL delivers Select. */
 static int case_heartbeat_passes_only_enter(uint8_t role)
 {
+	static const uint8_t none[14] = {0};
 	const uint8_t *rings = (role == 2u) ? rings_2p : rings_1p;
+	uint8_t want[14];
+	const uint8_t *got;
 
 	world_reset(role);
 	heartbeat = 1u;
 	CHECK(check_role_map(rings) == 0);
-	CHECK(press(0xFFu, ENTER_BIT)[ENTER_SLOT] == 0x28u);
-	CHECK(press(0xFFu, (uint8_t)(0x3Fu & ~ENTER_BIT))[ENTER_SLOT] == 0u);
+	got = press(0u, SELECT_1P_BIT);
+	CHECK((got != NULL) && (memcmp(got, none, 14u) == 0));
+	got = press(0u, SELECT_2P_BIT);
+	CHECK((got != NULL) && (memcmp(got, none, 14u) == 0));
+	got = press(0xFFu, 0x3Fu);
+	expected(rings, 0xFFu, 0x3Fu, want);
+	CHECK(want[ENTER_SLOT] == 0x28u);
+	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
+	got = press(0xFFu, (uint8_t)(0x3Fu & ~ENTER_BIT));
+	CHECK((got != NULL) && (memcmp(got, none, 14u) == 0));
 
 	/* The key map comes back when the heartbeat stops. */
 	heartbeat = 0u;
 	CHECK(press(0x01u, 0x00u)[0] == rings[0]);
+	return 0;
+}
+
+/* Select follows the pin on either board: PB10 (bit 4) is player 1's SELECT,
+ * '3' (p1Btn9), and PB11 (bit 5) player 2's, keypad '*' (p2Btn9). A board wired
+ * with both gives each player theirs; both held list both usages. Firmware up
+ * to v1.6.2-beta.3 sent F5/F6 here, which segatools does not read. */
+static int case_select_follows_the_pin(uint8_t role)
+{
+	static const uint8_t none[14] = {0};
+	const uint8_t *rings = (role == 2u) ? rings_2p : rings_1p;
+	uint8_t want[14];
+	const uint8_t *got;
+
+	world_reset(role);
+	memset(want, 0, sizeof(want));
+	want[SELECT_1P_SLOT] = SELECT_1P_KEY;
+	got = press(0u, SELECT_1P_BIT);
+	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
+
+	memset(want, 0, sizeof(want));
+	want[SELECT_2P_SLOT] = SELECT_2P_KEY;
+	got = press(0u, SELECT_2P_BIT);
+	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
+
+	want[SELECT_1P_SLOT] = SELECT_1P_KEY;
+	got = press(0u, SELECT_1P_BIT | SELECT_2P_BIT);
+	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
+
+	/* Next to every other button, and released again. */
+	got = press(0xFFu, 0x3Fu);
+	expected(rings, 0xFFu, 0x3Fu, want);
+	CHECK((want[SELECT_1P_SLOT] == SELECT_1P_KEY) && (want[SELECT_2P_SLOT] == SELECT_2P_KEY));
+	CHECK((got != NULL) && (memcmp(got, want, 14u) == 0));
+	got = press(0u, 0u);
+	CHECK((got != NULL) && (memcmp(got, none, 14u) == 0));
+
+	for (int s = 0; s < kbd_sends; s++) {
+		CHECK(memchr(kbd_log[s], OLD_F5, 14u) == NULL);
+		CHECK(memchr(kbd_log[s], OLD_F6, 14u) == NULL);
+	}
 	return 0;
 }
 
@@ -402,6 +472,8 @@ int main(int argc, char **argv)
 	case 2: return case_heartbeat_passes_only_enter(1u);
 	case 3: return case_heartbeat_passes_only_enter(2u);
 	case 4: return case_role_change_never_mixes_the_two_maps();
+	case 5: return case_select_follows_the_pin(1u);
+	case 6: return case_select_follows_the_pin(2u);
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;
