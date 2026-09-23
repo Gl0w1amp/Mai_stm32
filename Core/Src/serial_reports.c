@@ -221,18 +221,30 @@ void serial_send_benchmark_reply(uint8_t cmd, const uint8_t *payload, uint8_t pa
 	(void) serial_cdc_tx_enqueue_high(cmd_tmp, idx + 1);
 }
 
+/* One CDC IN packet, the most usb_reporter_cdc_enqueue() takes. */
+#define FOCUS_FRAME_MAX 64u
+
 uint8_t serial_capsense_debug_emit_focus(const float *focus_values, uint8_t count,
 		const uint8_t *vofa_tail, uint8_t tail_len)
 {
-	if ((focus_values == NULL) || (count == 0u)) {
+	uint8_t frame[FOCUS_FRAME_MAX];
+	uint16_t len = (uint16_t) (count * sizeof(float));
+
+	if ((focus_values == NULL) || (count == 0u) ||
+			((vofa_tail == NULL) && (tail_len != 0u)) ||
+			((uint16_t) (len + tail_len) > sizeof(frame))) {
 		return 0u;
 	}
-	(void) serial_cdc_tx_enqueue_low((const uint8_t *) focus_values,
-			(uint16_t) (count * sizeof(float)));
-	if ((vofa_tail != NULL) && (tail_len != 0u)) {
-		(void) serial_cdc_tx_enqueue_low(vofa_tail, tail_len);
+	/* One JustFloat frame, the floats and VOFA's tail, is one packet: queued
+	 * whole or dropped whole. Sent as two, a full low queue (one frame per
+	 * Touch_Task pass, one packet per UsbTx pass) kept the floats and dropped
+	 * the tail, and a reply to a COM-port command, which the high queue serves
+	 * first, could land between them; VOFA+ lost its frame boundary. */
+	memcpy(frame, focus_values, len);
+	if (tail_len != 0u) {
+		memcpy(&frame[len], vofa_tail, tail_len);
 	}
-	return 1u;
+	return serial_cdc_tx_enqueue_low(frame, (uint16_t) (len + tail_len));
 }
 
 uint8_t serial_capsense_debug_emit_raw(const uint16_t *raw_values, uint8_t value_count)

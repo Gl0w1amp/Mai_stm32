@@ -24,11 +24,14 @@ Defects (0c5a921 and earlier):
 - EXIT_DEBUG_MODE always restored, also after a game session had ended debug
   mode: the Hub's late exit forced the button LEDs back to the local mode in
   the middle of the game. It now restores only while debug mode is on.
+- The focus debug stream sent each JustFloat frame as two CDC packets (floats,
+  then VOFA's tail): a full low queue kept the floats and dropped the tail,
+  and an ack to a COM-port command could land between the two. One packet now.
 
 FW_TEST_REV=<git rev> runs the same fixture against a committed revision.
 Measured on 0c5a921: exactly the cases marked PRE-FIX FAIL fail, plus the
-source check for the blind delay (11 of 19); the others pin behaviour the fixes
-had to keep and pass there as well.
+source check for the blind delay (12 of 20); the others pin behaviour the
+fixes had to keep and pass there as well.
 """
 import re
 import unittest
@@ -83,6 +86,10 @@ class CommandTransportTests(unittest.TestCase):
 
     def test_vendor_replies_never_reach_the_game_port(self):
         self.run_case(3)
+
+    # PRE-FIX FAIL
+    def test_focus_frames_stay_whole_around_com_port_acks(self):
+        self.run_case(4)
 
     # Reset and jump commands wait for their ack.
     # PRE-FIX FAIL

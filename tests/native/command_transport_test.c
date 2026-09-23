@@ -659,6 +659,87 @@ static int case_vendor_replies_never_reach_the_game_port(void)
 	return 0;
 }
 
+/* VOFA+ on the COM port, focus debug stream: FF 09 00 08, then FF 0A 01 ch cs
+ * whenever the developer picks another channel. Touch_Task emits one JustFloat
+ * frame (6 floats + tail 00 00 80 7F) every millisecond, UsbTx_Task sends one
+ * CDC packet per pass. VOFA+ finds its frames by the tail, so the byte stream
+ * it reads must be whole frames, with the acks only between two of them. */
+#define FOCUS_FLOATS 6u
+static const uint8_t vofa_tail[4] = {0x00u, 0x00u, 0x80u, 0x7Fu};
+
+static void touch_task_pass(uint32_t seq)
+{
+	float values[FOCUS_FLOATS] = {100.0f, 200.0f, 150.0f, -1.0f, 0.0f, 0.0f};
+
+	values[5] = (float)(seq & 0xFFu);
+	if ((debug_flag != 0u) && (debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_FOCUS)) {
+		(void)serial_capsense_debug_emit_focus(values, FOCUS_FLOATS, vofa_tail, sizeof(vofa_tail));
+	}
+}
+
+/* THE DEFECT (two of them). The floats and the tail went out as two low-queue
+ * packets. At one frame per Touch_Task pass the low queue fills within a few
+ * milliseconds, and from then on it took each frame's floats and dropped its
+ * tail. And since COM-port commands are answered on the COM port, an ack from
+ * the high queue, which is served first, could fall between the two halves. */
+static int case_focus_frames_stay_whole_around_com_port_acks(void)
+{
+	static uint8_t stream[LOG_MAX * 64];
+	size_t n = 0u;
+	size_t p = 0u;
+	int frames = 0;
+	int acks = 0;
+	int sent = 1;
+
+	world_reset(1000u);
+	host_sends(CDC, SERIAL_CMD_TO_DEBUG_MODE, NULL, 0u);
+	for (uint32_t ms = 0u; ms < 600u; ms++) {
+		/* Two early changes (either half of a two-packet frame at the head
+		 * of the queue, before it fills), then one now and then. */
+		if ((ms == 4u) || (ms == 5u) || ((ms % 37u) == 36u)) {
+			uint8_t channel = (uint8_t)(ms % 34u);
+
+			host_sends(CDC, SERIAL_CMD_SET_DEBUG_CHANNEL, &channel, 1u);
+			sent++;
+		}
+		touch_task_pass(ms);
+		command_task_pass();
+		world_pass();
+	}
+	CHECK(debug_flag == 1u);
+	CHECK(vendor_count == 0);
+	for (int i = 0; i < cdc_count; i++) {
+		memcpy(&stream[n], cdc_log[i].data, cdc_log[i].len);
+		n += cdc_log[i].len;
+	}
+	while (p < n) {
+		if ((stream[p] == 0xFFu) && (p + 4u <= n) &&
+				((stream[p + 1u] == SERIAL_CMD_TO_DEBUG_MODE) ||
+				(stream[p + 1u] == SERIAL_CMD_SET_DEBUG_CHANNEL)) &&
+				frame_ok(&stream[p], (uint16_t)(n - p), stream[p + 1u])) {
+			CHECK(stream[p + 3u + stream[p + 2u] - 1u] == 1u);	/* ok */
+			acks++;
+			p += stream[p + 2u] + 4u;
+			continue;
+		}
+		if ((p + FOCUS_FLOATS * 4u + 4u > n) ||
+				(memcmp(&stream[p + FOCUS_FLOATS * 4u], vofa_tail, 4u) != 0)) {
+			fprintf(stderr, "no whole JustFloat frame at byte %u of %u, after %d frames and %d acks:",
+					(unsigned)p, (unsigned)n, frames, acks);
+			for (size_t k = p; (k < n) && (k < p + 36u); k++) {
+				fprintf(stderr, " %02X", stream[k]);
+			}
+			fprintf(stderr, "\n");
+			return 1;
+		}
+		frames++;
+		p += FOCUS_FLOATS * 4u + 4u;
+	}
+	CHECK(acks == sent);
+	CHECK(frames >= 550);
+	return 0;
+}
+
 /* ---- item 3: reset and jump commands wait for their ack ------------------- */
 static int reset_sequence_ok(int kind)
 {
@@ -1038,6 +1119,7 @@ int main(int argc, char **argv)
 	case 1: return case_route_is_per_command();
 	case 2: return case_cdc_reply_shares_the_port_with_the_binary_stream();
 	case 3: return case_vendor_replies_never_reach_the_game_port();
+	case 4: return case_focus_frames_stay_whole_around_com_port_acks();
 	case 10: return case_reset_follows_the_ack();
 	case 11: return case_uncollected_ack_still_resets_within_the_old_delay();
 	case 12: return case_bootloader_jump_over_cdc_with_the_stream_running();

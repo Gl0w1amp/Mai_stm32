@@ -134,6 +134,17 @@ reads on a free COM port: while an IO DLL heartbeats, even over Vendor HID
 only, `TO_DEBUG_MODE` is refused and a heartbeat ends focus mode. Close the IO
 DLL to tune thresholds live.
 
+The focus stream sends one VOFA+ JustFloat frame per millisecond on CDC IN: six
+little-endian floats (raw count, enter line, release line, hold state, touched,
+hold duration of the selected channel) and the tail `00 00 80 7F`, as one
+packet. Over the COM port the acks of `TO_DEBUG_MODE` and `SET_DEBUG_CHANNEL`
+arrive in the same byte stream, always between two whole frames, so VOFA+ sees
+at most a few bytes of junk before the next frame. Up to v1.6.2-beta.3 a frame
+went out as two packets, floats then tail, at twice the rate the CDC endpoint
+is served: once the queue was full the floats kept going out and the tails were
+dropped (seen in the host model, not on a board). The acks went to Vendor HID
+then; answered on the COM port, they could also have split a frame.
+
 ### System Commands
 
 System management and information.
