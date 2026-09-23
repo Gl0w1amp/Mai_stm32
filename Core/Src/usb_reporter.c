@@ -16,6 +16,7 @@
 #include "byte_pack.h"
 #include "task.h"
 #include "usbd_cdc_acm_if.h"
+#include "usbd_desc.h"
 #include "usbd_hid_custom_if.h"
 #include "usbd_hid_keyboard.h"
 #include "usbd_hid_touch_if.h"
@@ -116,7 +117,6 @@ typedef struct {
 } usb_in_gate_t;
 
 extern USBD_HandleTypeDef hUsbDevice;
-extern uint8_t keyboard_sheet[14];
 
 static QueueHandle_t cdc_high_queue = NULL;
 static QueueHandle_t cdc_low_queue = NULL;
@@ -718,9 +718,32 @@ static void usb_reporter_maybe_enqueue_custom_buttons(uint8_t debug_flag,
 	}
 }
 
+/* Keyboard HID usages per controller role, one slot per button: 8 ring buttons
+ * (button_bits[0]), then 6 function buttons (button_bits[1]). They are the
+ * defaults of segatools' built-in mai2io/aimeio, so a board works in direct
+ * mode (no IO DLL) without a [button] section in segatools.ini:
+ *  - 1P rings W E D C X Z A Q (p1Btn1-8);
+ *  - 2P rings keypad 8 9 6 3 2 1 4 7 (p2Btn1-8 = VK_NUMPAD8 ...); up to
+ *    v1.6.2-beta.3 a 2P board sent the 1P keys. Windows turns keypad usages
+ *    into VK_NUMPADx only while NumLock is on; with it off they arrive as
+ *    arrows/Home/End/PgUp/PgDn and mai2io sees no button;
+ *  - F1 F2 F3 Enter F5 F6 on both boards: test/service/coin ([io4]) and card
+ *    scan ([aime] scan) exist once per cabinet in segatools, so there is no
+ *    2P key to send, and nothing in segatools reads F5/F6.
+ * Row 0 is byte-identical to the single map (button.c keyboard_sheet) that
+ * every board sent before. */
+static const uint8_t keyboard_keymap[2][USB_REPORTER_KEYBOARD_REPORT_SIZE] = {
+	{ 0x1A,0x08,0x07,0x06,0x1B,0x1D,0x04,0x14,0x3A,0x3B,0x3C,0x28,0x3E,0x3F },
+	{ 0x60,0x61,0x5E,0x5B,0x5A,0x59,0x5C,0x5F,0x3A,0x3B,0x3C,0x28,0x3E,0x3F }
+};
+
 static void usb_reporter_build_keyboard_report(const input_snapshot_t *snapshot,
-		uint8_t heartbeat_active, uint8_t *report)
+		uint8_t heartbeat_active, uint8_t role, uint8_t *report)
 {
+	/* One map for the whole report, picked from the caller's single read of the
+	 * role: a report never mixes 1P and 2P keys. */
+	const uint8_t *keymap = keyboard_keymap[(role == 2u) ? 1u : 0u];
+
 	memset(report, 0, USB_REPORTER_KEYBOARD_REPORT_SIZE);
 	if ((snapshot == NULL) || (report == NULL)) {
 		return;
@@ -729,15 +752,15 @@ static void usb_reporter_build_keyboard_report(const input_snapshot_t *snapshot,
 	if (heartbeat_active == 0u) {
 		for (uint8_t i = 0u; i < 8u; i++) {
 			report[i] = ((snapshot->button_bits[0] & (uint8_t)(1u << i)) != 0u) ?
-					keyboard_sheet[i] : 0u;
+					keymap[i] : 0u;
 		}
 		for (uint8_t i = 0u; i < 6u; i++) {
 			report[i + 8u] = ((snapshot->button_bits[1] & (uint8_t)(1u << i)) != 0u) ?
-					keyboard_sheet[i + 8u] : 0u;
+					keymap[i + 8u] : 0u;
 		}
 	} else {
 		report[11] = ((snapshot->button_bits[1] & (uint8_t)(1u << 3u)) != 0u) ?
-				keyboard_sheet[11] : 0u;
+				keymap[11] : 0u;
 	}
 }
 
@@ -775,7 +798,13 @@ static void usb_reporter_keyboard_service(uint8_t heartbeat_active)
 		return;
 	}
 
-	usb_reporter_build_keyboard_report(&snapshot, heartbeat_active, report);
+	/* The key map follows the role the host enumerated, the one that picked
+	 * PID 52A5/52A6 (usbd_desc.c). main.c sets it from Flash before USB starts;
+	 * only SET_CONTROLLER_ROLE (0x1B) changes it, at most 100 ms before the reset
+	 * that re-enumerates the board. Not `player`: the game's {L..}/{R..} touch
+	 * commands overwrite that one. */
+	usb_reporter_build_keyboard_report(&snapshot, heartbeat_active,
+			USBD_GetControllerRole(), report);
 	if ((last_keyboard_report_valid != 0u) &&
 			(memcmp(last_keyboard_report, report, sizeof(report)) == 0)) {
 		return;

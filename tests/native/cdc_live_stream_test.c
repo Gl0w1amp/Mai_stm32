@@ -101,7 +101,14 @@ static UBaseType_t uxQueueSpacesAvailable(QueueHandle_t q) { return (UBaseType_t
 
 typedef struct { uint8_t dev_state; } USBD_HandleTypeDef;
 USBD_HandleTypeDef hUsbDevice;
+/* The 1P key map. Firmware up to v1.6.2-beta.3 reads it from this global
+ * (button.c); later firmware has its own per-role table and asks for the role
+ * that picked the USB PID, which is 1P here. */
+static const uint8_t keymap_1p[14] = {
+	0x1A, 0x08, 0x07, 0x06, 0x1B, 0x1D, 0x04, 0x14, 0x3A, 0x3B, 0x3C, 0x28, 0x3E, 0x3F
+};
 uint8_t keyboard_sheet[14];
+static uint8_t USBD_GetControllerRole(void) { return 1u; }
 volatile uint8_t touch_scan_flag = 0;
 uint8_t player = 1;
 
@@ -249,9 +256,7 @@ static void world_reset(uint32_t t0)
 	memset(ep_busy, 0, sizeof(ep_busy));
 	memset(&fake_snapshot, 0, sizeof(fake_snapshot));
 	memset(kbd_last, 0xEE, sizeof(kbd_last));
-	for (int i = 0; i < 14; i++) {
-		keyboard_sheet[i] = (uint8_t)(4 + i);
-	}
+	memcpy(keyboard_sheet, keymap_1p, sizeof(keyboard_sheet));
 	cdc_blocked = cdc_log_count = cdc_log_overflow = kbd_sends = 0;
 	debug_flag = 0u;
 	debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
@@ -773,9 +778,9 @@ static int case_heartbeat_still_suppresses_the_key_mapping(void)
 	world_reset(1000u);
 	fake_snapshot.button_bits[0] = 0x05u;
 	fake_snapshot.button_bits[1] = 0x01u;
-	mapped[0] = keyboard_sheet[0];
-	mapped[2] = keyboard_sheet[2];
-	mapped[8] = keyboard_sheet[8];
+	mapped[0] = keymap_1p[0];
+	mapped[2] = keymap_1p[2];
+	mapped[8] = keymap_1p[8];
 
 	CHECK(game_takes_the_port() == 0);
 	run(10u);
@@ -791,7 +796,7 @@ static int case_heartbeat_still_suppresses_the_key_mapping(void)
 	/* Key 11 is the one key IO mode keeps. */
 	fake_snapshot.button_bits[1] = 0x09u;
 	run(10u);
-	CHECK(kbd_last[11] == keyboard_sheet[11]);
+	CHECK(kbd_last[11] == keymap_1p[11]);
 	kbd_last[11] = 0u;
 	CHECK(memcmp(kbd_last, none, sizeof(none)) == 0);
 

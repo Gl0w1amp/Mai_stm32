@@ -251,6 +251,8 @@ static uint8_t mai2_hid_raw_debug_stream(const uint16_t *raw_values, uint8_t val
 static uint16_t USBD_GetControllerPid(void) { return 0x52A5u; }
 static int role_sets;
 static void USBD_SetControllerRole(uint8_t role) { (void)role; role_sets++; }
+/* The keyboard HID key map follows the enumerated role; 1P here. */
+static uint8_t USBD_GetControllerRole(void) { return 1u; }
 static void FET_LED_Update(uint8_t body, uint8_t ext, uint8_t side) { (void)body; (void)ext; (void)side; }
 
 /* FIRMWARE_MODULE */

@@ -24,7 +24,7 @@ Mouse, audio, MSC, DFU, and printer classes are disabled in this firmware.
 | Endpoint | Direction | Interface | Transfer | Packet/report size | Purpose |
 |:--|:--|:--|:--|:--|:--|
 | `0x00` / `0x80` | OUT / IN | Control EP0 | Control | 64 bytes | USB enumeration, descriptors, and class control requests |
-| `0x81` | IN | Keyboard HID | Interrupt | 14-byte report | Keyboard/button emulation reports |
+| `0x81` | IN | Keyboard HID | Interrupt | 14-byte report | Keyboard/button emulation reports, ring keys per controller role (see [Keyboard HID](#keyboard-hid)) |
 | `0x82` | IN | Custom HID | Interrupt | 24-byte firmware payload, 25-byte host input report | Button bitmap, sequence, piggybacked 34-channel touch bitmap, and benchmark reports; usage page `0xFFCA`, usage `0x0001` |
 | `0x83` | IN | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Responses to commands received on `0x01`, usage page `0xFFCA`, usage `0x0002` |
 | `0x01` | OUT | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Host command input, usage page `0xFFCA`, usage `0x0002` |
@@ -69,6 +69,61 @@ completion seen) plus 50 ms for the host program to read it from its driver.
 The wait ends no later than the fixed delay these commands used before: 100 ms
 for `0x10` and `0x1B`, 200 ms for `0x21` and `0x25`, measured from the command.
 An ack the host never collects (COM port closed) costs no more than that.
+
+## Keyboard HID
+
+In direct mode (the game runs segatools' built-in `mai2io`/`aimeio`, no IO DLL)
+the keyboard HID is the only path for the buttons, the operator keys and card
+scan. The 14-byte report has one slot per button: the key's HID usage while the
+button is held, `0` otherwise. The keys are segatools' defaults, so
+`segatools.ini` needs no `[button]` section. The ring keys follow the controller
+role, the one that picked the USB PID (`0x52A5` 1P, `0x52A6` 2P). The role is
+set at boot and changes only through `SET_CONTROLLER_ROLE` (`0x1B`), which
+reboots the board.
+
+| Slot | Button | 1P board key | 2P board key | segatools setting |
+|:--|:--|:--|:--|:--|
+| 0-7 | Ring buttons 1-8 (`button_bits[0]` bits 0-7) | `W E D C X Z A Q` (usages `1A 08 07 06 1B 1D 04 14`) | Keypad `8 9 6 3 2 1 4 7` (usages `60 61 5E 5B 5A 59 5C 5F`) | `[button] p1Btn1`-`8` / `p2Btn1`-`8` |
+| 8 | `button_bits[1]` bit 0 | `F1` (`3A`) | `F1` | `[io4] test` |
+| 9 | `button_bits[1]` bit 1 | `F2` (`3B`) | `F2` | `[io4] service` |
+| 10 | `button_bits[1]` bit 2 | `F3` (`3C`) | `F3` | `[io4] coin` |
+| 11 | `button_bits[1]` bit 3 | `Enter` (`28`) | `Enter` | `[aime] scan` |
+| 12 | `button_bits[1]` bit 4 | `F5` (`3E`) | `F5` | not read |
+| 13 | `button_bits[1]` bit 5 | `F6` (`3F`) | `F6` | not read |
+
+- Test, service, coin and card scan exist only once per cabinet in segatools,
+  so both boards send the same function keys. No key is sent for segatools'
+  Select button (`p1Btn9` = `3`, `p2Btn9` = keypad `*`).
+- Firmware up to v1.6.2-beta.3 sent the 1P keys from a 2P board too. The 1P
+  report is unchanged.
+- While a `HEART_BEAT` (`0x11`) hold is open (an IO DLL is running) only slot
+  11, `Enter` for card scan, is sent, on both boards. The IO DLL delivers
+  everything else.
+
+!!! note "A 2P board needs NumLock on"
+    Windows reports the keypad usages as `VK_NUMPAD8` and so on only while
+    NumLock is on. With NumLock off the same keys arrive as Up, Page Up, Right,
+    Page Down, Down, End, Left and Home, and segatools' default 2P binding sees
+    no ring button; the game window gets navigation keys instead. NumLock is one
+    state shared by all keyboards on the PC. Keep it on, for example as the
+    logon default (`InitialKeyboardIndicators` = `2` under
+    `HKEY_USERS\.DEFAULT\Control Panel\Keyboard`). The board cannot see or set
+    NumLock: that needs a keyboard LED output report, and the report descriptor
+    is frozen.
+
+!!! warning "Updating from v1.6.2-beta.3 or earlier (direct mode)"
+    Only 2P boards change. For release notes:
+
+    - A 2P board sends the keypad keys above, which need NumLock on.
+    - Delete any `[button] p2Btn1`-`p2Btn8` (or `p1Btn`) remap that was added to
+      make the old keys work, for example `p2Btn1`-`8` = `0x57 0x45 0x44 0x43
+      0x58 0x5A 0x41 0x51` (`W E D C X Z A Q`). It no longer matches anything
+      the board sends, and every ring button is dead.
+    - A board played as 1P must have role 1 (1P) in the Hub. A board left on
+      role 2 and mapped to the 1P COM port now sends keypad keys, which the 1P
+      binding does not read.
+    - An IO DLL setup is not affected while the DLL heartbeats: the keyboard
+      then sends only `Enter`, the same on both boards.
 
 ## Control Requests Addressed to an Endpoint
 

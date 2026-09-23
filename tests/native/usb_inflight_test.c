@@ -94,7 +94,10 @@ static UBaseType_t uxQueueSpacesAvailable(QueueHandle_t q) { return (UBaseType_t
 
 typedef struct { uint8_t dev_state; } USBD_HandleTypeDef;
 USBD_HandleTypeDef hUsbDevice;
+/* Key map input of firmware up to v1.6.2-beta.3; later firmware has its own
+ * per-role table and asks for the role that picked the USB PID. */
 uint8_t keyboard_sheet[14];
+static uint8_t USBD_GetControllerRole(void) { return 1u; }
 
 enum { EP_CDC, EP_CUSTOM, EP_VENDOR, EP_KEYBOARD, EP_TOUCH, EP_COUNT };
 

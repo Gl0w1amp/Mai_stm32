@@ -12,9 +12,6 @@
 static float button_init_state[8];
 uint8_t button[2];
 bool button_disable_flag = false;
-uint8_t keyboard_sheet[14] = {
-	0x1A,0x08,0x07,0x06,0x1B,0x1D,0x04,0x14,0x3A,0x3B,0x3C,0x28,0x3E,0x3F
-};
 
 void button_init(){
 	GPIO_InitTypeDef GPIO_InitStruct = {0};
