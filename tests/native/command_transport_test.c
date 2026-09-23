@@ -1,5 +1,5 @@
-/* Host-native fixture for the command transports: where a command's reply
- * goes. No target hardware is involved.
+/* Host-native fixture for the command transports: where a command's reply goes
+ * and when a reset/jump command resets. No target hardware is involved.
  *
  * Real firmware spliced in below: the complete serial_protocol.c (byte-stream
  * parser, command queue), usb_reporter.c (queues, IN endpoints, live stream),
@@ -14,11 +14,12 @@
  * its pass. run() also gives Command_Task its turn every millisecond, the way
  * app_freertos.c drains the receive ring and dispatches (pinned by the Python
  * source test). A handler that calls osDelay() lets only the world run: it is
- * Command_Task that sleeps.
+ * Command_Task that sleeps. Resets and jumps end in a longjmp back to the case.
  *
- * The hosts are modelled on their sources: the AffineLab C IO DLL heartbeats on
- * the COM port, reads FF 01 frames and asks for board info there; the
- * Universals Hub and the Rust IO DLL use vendor HID only; the game in direct
+ * The hosts are modelled on their sources: boot_test.py --app-jump writes
+ * FF 25 00 25 to the COM port and reads the ack there; the AffineLab C IO DLL
+ * heartbeats on the COM port, reads FF 01 frames and asks for board info there;
+ * the Universals Hub and the Rust IO DLL use vendor HID only; the game in direct
  * mode opens the COM port itself ({RSET} {HALT} ... {STAT}). */
 #define __USE_MINGW_SETJMP_NON_SEH
 #include <setjmp.h>
@@ -253,6 +254,22 @@ static void FET_LED_Update(uint8_t body, uint8_t ext, uint8_t side) { (void)body
 
 /* FIRMWARE_MODULE */
 
+/* Upper bounds and read grace of the reset/jump wait. Revisions before it have
+ * the same blind delays as bare numbers. */
+#ifndef RESET_ACK_WAIT_MS
+#define RESET_ACK_WAIT_MS 100u
+#endif
+#ifndef JUMP_ACK_WAIT_MS
+#define JUMP_ACK_WAIT_MS 200u
+#endif
+#ifndef ACK_READ_GRACE_MS
+#define ACK_READ_GRACE_MS 50u
+#endif
+/* A completed IN transfer has only reached the host's driver; a program that
+ * polls its port every 10-20 ms needs this long before the device drops off
+ * the bus, whatever the firmware's constant says. */
+#define HOST_READ_MIN_MS 20u
+
 /* ---- the rest of the firmware, faked --------------------------------------- */
 const char VERSION[] = "vTEST";
 osThreadId CommandTaskHandle = NULL;
@@ -389,6 +406,20 @@ static void run(uint32_t ms)
 		command_task_pass();
 		world_pass();
 	}
+}
+
+/* Command_Task's turn right now; returns what reset the board, if anything. */
+static int command_task_until_reset(void)
+{
+	int kind;
+
+	event_count = 0;
+	reset_tick = 0u;
+	kind = setjmp(reset_jmp);
+	if (kind == 0) {
+		command_task_pass();
+	}
+	return kind;
 }
 
 static void heartbeats_start(uint8_t transport)
@@ -627,6 +658,153 @@ static int case_vendor_replies_never_reach_the_game_port(void)
 	return 0;
 }
 
+/* ---- item 3: reset and jump commands wait for their ack ------------------- */
+static int reset_sequence_ok(int kind)
+{
+	if (kind == EV_RESET) {
+		/* __disable_irq(); reset_guard_prepare_intentional_reset(); NVIC_SystemReset(); */
+		CHECK(event_count == 3);
+		CHECK((events[0] == EV_DISABLE_IRQ) && (events[1] == EV_PREPARE) && (events[2] == EV_RESET));
+	} else {
+		/* dfu_jump.c announces the reset itself. */
+		CHECK(event_count == 1);
+		CHECK(events[0] == kind);
+	}
+	return 0;
+}
+
+typedef struct {
+	uint8_t cmd;
+	uint8_t n;
+	uint8_t payload;
+	int kind;
+	uint32_t limit;
+} reset_request_t;
+
+static const reset_request_t resets[] = {
+	{SERIAL_CMD_RESET, 0u, 0u, EV_RESET, RESET_ACK_WAIT_MS},
+	{SERIAL_CMD_SET_CONTROLLER_ROLE, 1u, 2u, EV_RESET, RESET_ACK_WAIT_MS},
+	{SERIAL_CMD_JUMP_TO_DFU, 0u, 0u, EV_DFU, JUMP_ACK_WAIT_MS},
+	{SERIAL_CMD_JUMP_TO_BOOTLOADER, 0u, 0u, EV_BOOTLOADER, JUMP_ACK_WAIT_MS},
+};
+#define RESET_COUNT (sizeof(resets) / sizeof(resets[0]))
+
+/* One reset/jump request on `transport`, handled by Command_Task right away.
+ * Returns the ack's packet, NULL if it never reached that transport. */
+static const in_packet_t *reset_request(const reset_request_t *q, uint8_t transport,
+		uint32_t *t0, int *kind)
+{
+	int mark = (transport == CDC) ? cdc_count : vendor_count;
+	int at;
+
+	host_sends(transport, q->cmd, &q->payload, q->n);
+	*t0 = tick;
+	*kind = command_task_until_reset();
+	at = (transport == CDC) ? cdc_reply(mark, q->cmd) : vendor_reply(mark, q->cmd);
+	if (at < 0) {
+		return NULL;
+	}
+	return (transport == CDC) ? &cdc_log[at] : &vendor_log[at];
+}
+
+/* THE DEFECT. The ack goes out, then the board resets a fixed 100/200 ms after
+ * the request whether the ack has left or not. Now the reset follows the ack's
+ * IN completion by the read grace, on either transport, also when the host
+ * collects the endpoint late (below the 50 ms in-flight watchdog). */
+static int case_reset_follows_the_ack(void)
+{
+	static const uint32_t late[3] = {0u, 20u, 45u};
+
+	for (size_t r = 0u; r < RESET_COUNT; r++) {
+		for (int t = 0; t < 2; t++) {
+			for (int l = 0; l < 3; l++) {
+				const reset_request_t *q = &resets[r];
+				uint8_t transport = (t == 0) ? HID : CDC;
+				const in_packet_t *ack;
+				uint32_t t0;
+				int kind;
+
+				world_reset(1000u);
+				if (late[l] != 0u) {
+					unpoll_ep = (transport == CDC) ? EP_CDC : EP_VENDOR;
+					unpoll_until = tick + late[l];
+					ep_unpolled[unpoll_ep] = 1;
+				}
+				ack = reset_request(q, transport, &t0, &kind);
+				if ((ack == NULL) || (kind != q->kind) || (ack->done_tick == 0u) ||
+						(reset_tick < ack->done_tick + ACK_READ_GRACE_MS) ||
+						(reset_tick > ack->done_tick + ACK_READ_GRACE_MS + 2u)) {
+					fprintf(stderr, "cmd 0x%02X on %s, collected %lu ms late: ack %s, "
+							"done +%lu, reset +%lu (kind %d)\n", q->cmd,
+							(transport == CDC) ? "CDC" : "vendor HID", (unsigned long)late[l],
+							(ack == NULL) ? "missing" : "found",
+							(unsigned long)((ack != NULL) ? ack->done_tick - t0 : 0u),
+							(unsigned long)(reset_tick - t0), kind);
+					return 1;
+				}
+				CHECK(ack->done_tick >= t0 + late[l]);
+				/* the host keeps time to read the ack out of its driver */
+				CHECK(reset_tick - ack->done_tick >= HOST_READ_MIN_MS);
+				CHECK(reset_tick - t0 <= q->limit);
+				CHECK(reset_sequence_ok(kind) == 0);
+			}
+		}
+	}
+	return 0;
+}
+
+/* The host never collects the ack (COM port closed right after the write, as
+ * the old C config tool does before its DFU download; a stalled vendor
+ * endpoint). The in-flight watchdog flushes it, and the board resets no later
+ * than the old blind delay. It never hangs. Also true of the old code. */
+static int case_uncollected_ack_still_resets_within_the_old_delay(void)
+{
+	for (size_t r = 0u; r < RESET_COUNT; r++) {
+		for (int t = 0; t < 2; t++) {
+			const reset_request_t *q = &resets[r];
+			uint8_t transport = (t == 0) ? HID : CDC;
+			uint32_t t0;
+			int kind;
+
+			world_reset(1000u);
+			ep_unpolled[(transport == CDC) ? EP_CDC : EP_VENDOR] = 1;
+			(void)reset_request(q, transport, &t0, &kind);
+			CHECK(kind == q->kind);
+			CHECK(reset_tick - t0 <= q->limit);
+			CHECK(reset_sequence_ok(kind) == 0);
+		}
+	}
+	return 0;
+}
+
+/* boot_test.py --app-jump next to a CDC IO DLL's binary stream: the ack reaches
+ * the COM port and the jump waits for it, not for the live frames around it.
+ * The reader takes 2 ms per packet, so a live frame is in flight at the end of
+ * every pass: a wait that counted those would run into its limit. */
+static int case_bootloader_jump_over_cdc_with_the_stream_running(void)
+{
+	const in_packet_t *ack;
+	uint32_t t0;
+	int kind;
+
+	world_reset(1000u);
+	ep_latency[EP_CDC] = 2u;
+	heartbeats_start(CDC);
+	run(50u);
+	ack = reset_request(&resets[3], CDC, &t0, &kind);
+	CHECK(ack != NULL);
+	CHECK((ack->len == 5u) && (memcmp(ack->data, "\xFF\x25\x01\x01\x26", 5u) == 0));
+	CHECK(kind == EV_BOOTLOADER);
+	CHECK(ack->done_tick != 0u);
+	CHECK(reset_tick - ack->done_tick <= ACK_READ_GRACE_MS + 2u);
+	CHECK(reset_tick - ack->done_tick >= ACK_READ_GRACE_MS);
+	CHECK(reset_tick - ack->done_tick >= HOST_READ_MIN_MS);
+	CHECK(vendor_count == 0);
+	/* the stream really kept a frame in flight the whole time */
+	CHECK(count_cdc_frames(0, SERIAL_CMD_AUTO_SCAN) >= (int)((reset_tick - 1000u) / 2u) - 12);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -636,6 +814,9 @@ int main(int argc, char **argv)
 	case 1: return case_route_is_per_command();
 	case 2: return case_cdc_reply_shares_the_port_with_the_binary_stream();
 	case 3: return case_vendor_replies_never_reach_the_game_port();
+	case 10: return case_reset_follows_the_ack();
+	case 11: return case_uncollected_ack_still_resets_within_the_old_delay();
+	case 12: return case_bootloader_jump_over_cdc_with_the_stream_running();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

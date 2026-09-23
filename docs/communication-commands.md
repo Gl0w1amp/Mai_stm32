@@ -105,17 +105,34 @@ System management and information.
 
 | Cmd  | Name | Payload | Response | Description |
 |:-----|:-----|:--------|:---------|:------------|
-| `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot). |
+| `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot) once the ack has left, see [Reset timing](#reset-timing). |
 | `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed. Only a heartbeat sent **on the COM port** refreshes the window that makes CDC carry periodic `AUTO_SCAN` reports (unless touch scan is enabled, `{STAT}`); one over Vendor HID leaves the COM port alone (see Device Reports below). |
 | `0x1A` | `GET_CONTROLLER_ROLE` | None | `FF 1A 03 [role] [pid_L] [pid_H] [CS]` | Read the persisted controller role. `role=1` means 1P, `role=2` means 2P. The returned PID matches the active USB identity. |
-| `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots so USB re-enumerates with the matching PID. |
-| `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode). |
+| `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots, once the ack has left, so USB re-enumerates with the matching PID. |
+| `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode) once the ack has left. |
+| `0x25` | `JUMP_TO_BOOTLOADER` | None | `FF 25 01 01 [CS]` | Reboot into the Affine bootloader once the ack has left (`boot_test.py --app-jump`, the Universals Hub). |
 | `0xF0` | `GET_BOARD_INFO` | None | `FF F0 [Len] [VerLen] [Ver...] [NameLen] [Name...] [UIDLen] [UID...] [CS]` | Get firmware version, board name, and MCU UID. |
 
 **Board Info Response Format:**
 - `Version Length` (1 byte) + `Version String`
 - `Name Length` (1 byte) + `Name String` (e.g., "1020-050201")
 - `UID Length` (1 byte) + `UID Bytes` (12 bytes)
+
+#### Reset timing
+
+`RESET`, `SET_CONTROLLER_ROLE` (on success), `JUMP_TO_DFU` and
+`JUMP_TO_BOOTLOADER` queue their ack on the transport the command came in on and
+hold the reset until it has left: nothing of it still queued, and the IN
+transfer that carried it completed (or given up by the 50 ms in-flight watchdog,
+when the host does not collect it; the packet stays armed, so a late poll may
+still read it). Then the host gets 50 ms to read the ack out of
+its driver: a completed transfer has only reached the driver, and a report the
+program has not read yet is lost when the device drops off the bus. The whole
+wait ends no later than 100 ms (`0x10`, `0x1B`) or 200 ms (`0x21`, `0x25`) after
+the command, the fixed delay these commands used before. With a host that
+collects the ack at once the board resets about 52 ms after the command.
+Firmware up to v1.6.2-beta.3 always waited the full fixed delay, whether the ack
+had left or not.
 
 ### Diagnostics Commands
 

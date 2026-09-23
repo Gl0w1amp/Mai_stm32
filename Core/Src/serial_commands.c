@@ -35,6 +35,13 @@
 #define DELAY_SETTING_COUNT 2u
 #define DELAY_SETTING_MAX 9u
 #define HEART_BEAT_HOLD_MS 300u
+/* Upper bounds of the wait for a reset/jump ack: the blind delays these
+ * commands used before (see serial_wait_ack_sent). */
+#define RESET_ACK_WAIT_MS 100u
+#define JUMP_ACK_WAIT_MS 200u
+/* Covers a host that polls its port every 10-20 ms on a 15.6 ms Windows timer;
+ * one that keeps a read pending (hidapi) has the ack as soon as it completes. */
+#define ACK_READ_GRACE_MS 50u
 #define RECOVERY_STATS_LAYOUT_VERSION 1u
 #define RECOVERY_STATS_FLAG_WATCHDOG_RUNNING 0x01u
 #define RECOVERY_STATS_FLAG_SAFE_MODE 0x02u
@@ -140,6 +147,32 @@ void command_notify_ready_from_isr(void)
 
 	vTaskNotifyGiveFromISR((TaskHandle_t) CommandTaskHandle, &higher_priority_task_woken);
 	portYIELD_FROM_ISR(higher_priority_task_woken);
+}
+
+/* Reset and jump commands used to reset a blind 100/200 ms after queueing their
+ * ack, gone out or not. Hold the reset until the ack has left on the transport
+ * it was queued on, then give the host ACK_READ_GRACE_MS: a completed transfer
+ * has only reached the host's driver, and what the program has not read yet is
+ * lost with the device. limit_ms bounds the whole wait and is the old delay, so
+ * a host that never collects the ack (COM port closed, endpoint not polled)
+ * waits no longer than before and Command_Task stays far inside the watchdog
+ * window. */
+static void serial_wait_ack_sent(uint8_t transport, uint32_t limit_ms)
+{
+	uint32_t start = HAL_GetTick();
+	uint32_t elapsed = 0u;
+
+	while (usb_reporter_reply_pending(transport) != 0u) {
+		if (elapsed >= limit_ms) {
+			return;
+		}
+		osDelay(1);
+		elapsed = HAL_GetTick() - start;
+	}
+	if (elapsed < limit_ms) {
+		osDelay(((limit_ms - elapsed) < ACK_READ_GRACE_MS) ?
+				(limit_ms - elapsed) : ACK_READ_GRACE_MS);
+	}
 }
 
 static void handle_serial_cmd_led(const serial_command_context_t *ctx)
@@ -495,7 +528,7 @@ static void handle_serial_cmd_set_controller_role(const serial_command_context_t
 	serial_reply_emit(SERIAL_CMD_SET_CONTROLLER_ROLE, p, 2u);
 
 	if (ok != 0u) {
-		osDelay(100);
+		serial_wait_ack_sent(ctx->transport, RESET_ACK_WAIT_MS);
 		__disable_irq();
 		/* Intentional reset, not a watchdog one (see reset_guard.h). */
 		reset_guard_prepare_intentional_reset();
@@ -634,8 +667,7 @@ static void handle_serial_cmd_reset(const serial_command_context_t *ctx)
 	// Send acknowledge before reset
 	uint8_t one = 1u;
 	serial_reply_emit(SERIAL_CMD_RESET, &one, 1u);
-	// Wait for transmission to complete
-	osDelay(100);
+	serial_wait_ack_sent(ctx->transport, RESET_ACK_WAIT_MS);
 	// Perform software reset
 	__disable_irq();
 	/* Intentional reset, not a watchdog one (see reset_guard.h). */
@@ -652,8 +684,7 @@ static void handle_serial_cmd_jump_to_dfu(const serial_command_context_t *ctx)
 	// Send acknowledge before jumping to DFU
 	uint8_t one = 1u;
 	serial_reply_emit(SERIAL_CMD_JUMP_TO_DFU, &one, 1u);
-	// Wait for transmission to complete
-	osDelay(200);  // Increased delay
+	serial_wait_ack_sent(ctx->transport, JUMP_ACK_WAIT_MS);
 
 	// Request DFU mode and reset (more reliable method)
 	Request_DFU_Mode_And_Reset();
@@ -667,7 +698,7 @@ static void handle_serial_cmd_jump_to_bootloader(const serial_command_context_t 
 	}
 	uint8_t one = 1u;
 	serial_reply_emit(SERIAL_CMD_JUMP_TO_BOOTLOADER, &one, 1u);
-	osDelay(200);
+	serial_wait_ack_sent(ctx->transport, JUMP_ACK_WAIT_MS);
 	Request_Affine_Bootloader_And_Reset();
 }
 

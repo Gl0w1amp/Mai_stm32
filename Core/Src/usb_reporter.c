@@ -67,6 +67,7 @@ typedef struct {
 typedef struct {
 	uint8_t pending;
 	uint8_t live_packet;
+	uint8_t high_packet;	/* from the high queue: replies, echoes, events */
 	uint16_t len;
 	uint32_t enqueue_tick;
 	uint32_t retry_count;
@@ -132,6 +133,10 @@ static volatile uint8_t cdc_in_ready = 1u;
  * that was not accompanied by a reporter-owned in-flight marker. */
 static volatile uint8_t cdc_in_watchdog_armed = 0u;
 static volatile uint32_t cdc_in_flight_start_tick = 0u;
+/* What the CDC transfer in flight (cdc_in_ready == 0) carries: a high-queue
+ * packet. Lets usb_reporter_reply_pending() tell a reply still on the wire from
+ * a live frame. Written by the UsbTx task right before each submit. */
+static volatile uint8_t cdc_in_flight_high = 0u;
 static uint32_t cdc_live_last_enqueue_tick = 0u;
 /* Transport the command being dispatched came in on; its reply goes back the
  * same way (serial_cdc_tx_enqueue_high). Command_Task stores it before each
@@ -249,6 +254,7 @@ static uint8_t usb_reporter_cdc_enqueue(QueueHandle_t queue,
 static uint8_t usb_reporter_cdc_dequeue(usb_reporter_cdc_endpoint_t *ep)
 {
 	usb_reporter_cdc_packet_t packet;
+	uint8_t high = 0u;
 
 	if (ep == NULL) {
 		return 0u;
@@ -257,6 +263,7 @@ static uint8_t usb_reporter_cdc_dequeue(usb_reporter_cdc_endpoint_t *ep)
 	if ((cdc_high_queue != NULL) &&
 			(xQueueReceive(cdc_high_queue, &packet, 0) == pdPASS)) {
 		/* high priority wins */
+		high = 1u;
 	} else if ((cdc_low_queue != NULL) &&
 			(xQueueReceive(cdc_low_queue, &packet, 0) == pdPASS)) {
 		/* low priority follows */
@@ -266,6 +273,7 @@ static uint8_t usb_reporter_cdc_dequeue(usb_reporter_cdc_endpoint_t *ep)
 
 	ep->pending = 1u;
 	ep->live_packet = 0u;
+	ep->high_packet = high;
 	ep->len = packet.len;
 	ep->enqueue_tick = packet.enqueue_tick;
 	ep->retry_count = 0u;
@@ -282,6 +290,7 @@ static uint8_t usb_reporter_cdc_dequeue_live_latest(
 
 	ep->pending = 1u;
 	ep->live_packet = 1u;
+	ep->high_packet = 0u;
 	ep->len = cdc_live_latest.len;
 	ep->enqueue_tick = cdc_live_latest.enqueue_tick;
 	ep->retry_count = 0u;
@@ -473,6 +482,7 @@ static void usb_reporter_cdc_service_endpoint(void)
 	 * STAT stream until the in-flight watchdog gives up: a 50 ms hole in the
 	 * touch stream each time (what v1.4.0..v1.6.0 did). */
 	now = HAL_GetTick();
+	cdc_in_flight_high = cdc_ep.high_packet;
 	cdc_in_ready = 0u;
 	cdc_in_watchdog_armed = 1u;
 	cdc_in_flight_start_tick = now;
@@ -969,6 +979,7 @@ void usb_reporter_reset(void)
 	cdc_in_ready = 1u;
 	cdc_in_watchdog_armed = 0u;
 	cdc_in_flight_start_tick = 0u;
+	cdc_in_flight_high = 0u;
 	cdc_live_last_enqueue_tick = 0u;
 	usb_in_gate_set_idle(&custom_hid_gate);
 	usb_in_gate_set_idle(&vendor_hid_gate);
@@ -1158,6 +1169,29 @@ void usb_reporter_notify_cdc_in_complete(uint8_t cdc_ch)
 		cdc_in_watchdog_armed = 0u;
 		cdc_in_flight_start_tick = 0u;
 	}
+}
+
+/* Whether a reply queued on `transport` is still on its way: in the queue, held
+ * in the endpoint slot, or submitted and not yet completed. Vendor HID IN
+ * carries nothing but replies; on CDC only the high queue counts (the replies,
+ * the legacy echoes and the benchmark event), not the live stream or the debug
+ * stream. A reply the in-flight watchdog or the CDC give-up dropped counts as
+ * gone. It may not be: the G4 endpoint flush is empty, so the packet stays
+ * armed and a host that polls late still reads it, unless the next submit on
+ * that endpoint rewrites it first. Callers bound their wait regardless.
+ * Command_Task only. It is the one producer of replies, and UsbTx_Task, which
+ * owns the endpoint state, preempts it, so a service pass is never seen half
+ * done (between a dequeue and its pending flag). */
+uint8_t usb_reporter_reply_pending(uint8_t transport)
+{
+	if (transport == SERIAL_COMMAND_TRANSPORT_CDC) {
+		return (uint8_t)((usb_reporter_cdc_high_waiting() != 0u) ||
+				((cdc_ep.pending != 0u) && (cdc_ep.high_packet != 0u)) ||
+				((cdc_in_ready == 0u) && (cdc_in_flight_high != 0u)));
+	}
+	return (uint8_t)(((vendor_hid_queue != NULL) &&
+			(uxQueueMessagesWaiting(vendor_hid_queue) != 0u)) ||
+			(vendor_ep.pending != 0u) || (vendor_hid_gate.ready == 0u));
 }
 
 void usb_reporter_notify_custom_hid_in_complete(void)

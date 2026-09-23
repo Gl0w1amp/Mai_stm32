@@ -63,6 +63,13 @@ Scan frames after `{STAT}`, or `AUTO_SCAN` frames for a host that sends
 `AUTO_SCAN`: the Rust IO DLL sends it there and never opens the COM port, while
 a game may hold that port open.
 
+`RESET` (`0x10`), `SET_CONTROLLER_ROLE` (`0x1B`), `JUMP_TO_DFU` (`0x21`) and
+`JUMP_TO_BOOTLOADER` (`0x25`) reset once their ack has left on its transport (IN
+completion seen) plus 50 ms for the host program to read it from its driver.
+The wait ends no later than the fixed delay these commands used before: 100 ms
+for `0x10` and `0x1B`, 200 ms for `0x21` and `0x25`, measured from the command.
+An ack the host never collects (COM port closed) costs no more than that.
+
 ## Control Requests Addressed to an Endpoint
 
 `GET_STATUS`, `SET_FEATURE` and `CLEAR_FEATURE(ENDPOINT_HALT)` for an endpoint

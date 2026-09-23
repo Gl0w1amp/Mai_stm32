@@ -1,4 +1,4 @@
-"""Command transports: where replies go.
+"""Command transports: where replies go, when resets happen.
 
 No target hardware or flashing. tests/native/command_transport_test.c runs the
 complete serial_protocol.c, usb_reporter.c, serial_reports.c and
@@ -7,16 +7,20 @@ builders, queues and IN endpoints - against fake back ends and a fake USB
 device that records every CDC IN packet and vendor HID IN report with the tick
 of its submit and of its IN completion.
 
-Defect (0c5a921 and earlier):
+Defects (0c5a921 and earlier):
 - Every command reply went to vendor HID IN. Hosts that write their command to
   the COM port read the reply there and never got it: boot_test.py --app-jump
   (FF 25 ack), the AffineLab C IO DLL's board-info request, the old C config
   tool, touch_hid_monitor.py --cdc. No host sends on the COM port and reads the
   reply on vendor HID, so a reply now goes back the way its command came.
+- RESET, SET_CONTROLLER_ROLE, JUMP_TO_DFU and JUMP_TO_BOOTLOADER reset a blind
+  100/200 ms after queueing the ack. They now reset once the ack has left
+  (IN completion) plus a read grace, bounded by the old delay.
 
 FW_TEST_REV=<git rev> runs the same fixture against a committed revision.
-Measured on 0c5a921: exactly the cases marked PRE-FIX FAIL fail (3 of 7); the
-others pin behaviour the fix had to keep and pass there as well.
+Measured on 0c5a921: exactly the cases marked PRE-FIX FAIL fail, plus the
+source check for the blind delay (6 of 11); the others pin behaviour the fixes
+had to keep and pass there as well.
 """
 import re
 import unittest
@@ -72,6 +76,18 @@ class CommandTransportTests(unittest.TestCase):
     def test_vendor_replies_never_reach_the_game_port(self):
         self.run_case(3)
 
+    # Reset and jump commands wait for their ack.
+    # PRE-FIX FAIL
+    def test_reset_and_jump_follow_the_ack_completion(self):
+        self.run_case(10)
+
+    def test_uncollected_ack_still_resets_within_the_old_delay(self):
+        self.run_case(11)
+
+    # PRE-FIX FAIL
+    def test_bootloader_jump_over_cdc_waits_for_its_ack_not_the_stream(self):
+        self.run_case(12)
+
     def test_fixture_rejects_an_unknown_case(self):
         self.run_case(3)  # builds (or reuses) the fixture
         exe = self.builder.exes["command_transport"]
@@ -103,6 +119,15 @@ class CommandTransportSourceTests(unittest.TestCase):
             self.assertNotIn("usb_reporter_vendor_hid_enqueue(", text)
             self.assertNotIn("usb_reporter_cdc_enqueue_high(", text)
         self.assertEqual(legacy.count("usb_reporter_cdc_enqueue_high("), 2)
+
+    def test_reset_and_jump_handlers_have_no_blind_delay_left(self):
+        commands = source("Core/Src/serial_commands.c").replace("\r\n", "\n")
+        for name in ("reset", "set_controller_role", "jump_to_dfu", "jump_to_bootloader"):
+            body = function(commands, f"static void handle_serial_cmd_{name}(const serial_command_context_t *ctx)")
+            self.assertNotIn("osDelay(", body, name)
+            self.assertRegex(body, r"serial_wait_ack_sent\(ctx->transport, (RESET|JUMP)_ACK_WAIT_MS\);", name)
+        self.assertRegex(commands, r"#define RESET_ACK_WAIT_MS 100u")
+        self.assertRegex(commands, r"#define JUMP_ACK_WAIT_MS 200u")
 
 
 if __name__ == "__main__":

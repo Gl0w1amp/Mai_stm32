@@ -90,6 +90,11 @@ void usb_reporter_notify_keyboard_hid_in_complete(void);
 void usb_reporter_notify_touch_hid_in_complete(void);
 void usb_reporter_notify_bus_reset_from_isr(void);
 
+/* A command reply queued on `transport` (serial_command_transport_t) has not
+ * left yet: still queued, held for its endpoint, or waiting for its IN
+ * completion. Command_Task only; see the definition. */
+uint8_t usb_reporter_reply_pending(uint8_t transport);
+
 /* Command replies go back on the transport their command came in on:
  * Command_Task names it before each dispatch, serial_cdc_tx_enqueue_high()
  * routes by it. */
