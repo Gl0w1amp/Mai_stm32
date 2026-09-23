@@ -557,6 +557,9 @@ unknown case exits 2). The fixtures supply fake peripherals, a fake tick and, fo
 the USB and deadline tests, critical-section stubs that fire the ISR at the first
 instant the real interrupt could run. The touch fixture takes the tie-break
 threshold from `capsense_internal.h` (the runner passes it as a `-D` define).
+`NativeBuilder.build_tree()` compiles complete files as separate translation
+units instead, for the AL94 USB stack. Host stand-ins for `main.h` and `usb.h`
+are in `tests/native/usb_stack/`.
 `reset_guard_test.c` defines `__USE_MINGW_SETJMP_NON_SEH` before `<setjmp.h>`;
 without it the fixture crashes on MinGW-w64 when built at `-Os`.
 
@@ -572,6 +575,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_cdc_live_stream.py` | 12 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
+| `test_usb_stack.py` | 11 | Complete AL94 stack (`usbd_conf.c`, core, composite, five classes, HID interfaces) over a fake PCD HAL, enumerated like a host. Goldens (5): configuration, device, string and report descriptors and container ID, 1P and 2P. Layout rules (6): `wTotalLength`, interface count, endpoint numbers 1 to 7, EP2 the only type mix, opened endpoints match the descriptor, PMA buffers aligned, disjoint, clear of the buffer table and inside 1 KiB, the endpoint table in `usb-endpoints.md` |
 | `test_build_config.py` | 2 | CI Makefile and `.cproject` agree on float `printf` support; no float conversion is printed without it |
 | `test_verify_firmware.py` | 6 | `scripts/verify_firmware.py` |
 

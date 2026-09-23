@@ -92,6 +92,35 @@ class NativeBuilder:
         self.exes[key] = exe
         return exe
 
+    def build_tree(self, key, fixture, sources, headers, include_dirs, defines=()):
+        """Build tests/native/<fixture> with complete firmware files as their own
+        translation units, for code that cannot be spliced into one file (the
+        AL94 USB stack repeats static names across files and includes headers by
+        relative path). `sources` and `headers` are repo-relative and are copied,
+        through source() so FW_TEST_REV applies, into a mirror of the repo tree;
+        `include_dirs` are repo-relative directories of that mirror. For
+        tests/native/<name>_test.c the directory tests/native/<name>/ is searched
+        first; it holds the host stand-ins for target-only headers such as
+        main.h. Cached by key."""
+        if key in self.exes:
+            return self.exes[key]
+        tree = self.out / key
+        for path in (*sources, *headers):
+            target = tree / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source(path), encoding="utf-8")
+        exe = self.out / (key + (".exe" if os.name == "nt" else ""))
+        host_headers = FIXTURES / Path(fixture).stem.removesuffix("_test")
+        includes = [host_headers, *(tree / d for d in include_dirs)]
+        proc = subprocess.run([self.cc, "-std=c11", "-O2", *[f"-D{d}" for d in defines],
+                               *[f"-I{d}" for d in includes], str(FIXTURES / fixture),
+                               *[str(tree / s) for s in sources], "-o", str(exe)],
+                              env=self.env, capture_output=True, text=True, timeout=60)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr)
+        self.exes[key] = exe
+        return exe
+
     def run(self, exe, case):
         return subprocess.run([str(exe), str(case)], env=self.env,
                               capture_output=True, text=True, timeout=5)

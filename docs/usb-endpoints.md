@@ -47,6 +47,36 @@ CDC OUT accepts older command senders and app-jump requests, but command
 responses are routed to Vendor HID IN. CDC IN should be treated as the legacy
 touch/status stream rather than a command response channel.
 
+## Layout Guard
+
+`tests/test_usb_stack.py` builds the real USB stack on the host and pins the
+configuration, device, string and report descriptors and the container ID byte
+for byte, for 1P and 2P. It also checks these rules:
+
+- Every endpoint number is 1 to 7. The peripheral has eight endpoint registers
+  and the HAL masks the number to 3 bits. AL94 numbers endpoints in sequence, so
+  one more IN endpoint would turn the Touch HID into `0x88`, which aliases EP0.
+  Setting `_USBD_CDC_ACM_COUNT` to 2 does exactly that.
+- IN and OUT on the same number use one register with one transfer type. EP2 is
+  the only mix (`0x82` interrupt IN, `0x02` bulk OUT). CDC opens first, so the
+  register ends up as interrupt. Released firmware already runs this way.
+- Every opened endpoint has its own single-buffered PMA buffer. Buffers are
+  half-word aligned, do not overlap each other or the buffer table, and fit in
+  the 1024-byte packet memory.
+- The endpoint table above matches the descriptor.
+
+Current PMA use (`Target/usbd_conf.c`), 510 of 1024 bytes:
+
+| Buffer | Offset | Bytes |
+|:--|:--|:--|
+| Buffer table (8 endpoints) | `0x000` | 64 |
+| `0x00` OUT / `0x80` IN | `0x040` / `0x080` | 64 / 64 |
+| `0x81` | `0x0C0` | 14 |
+| `0x82` | `0x0CE` | 24 |
+| `0x83` / `0x01` | `0x0E6` / `0x126` | 64 / 64 |
+| `0x84` / `0x02` / `0x85` | `0x166` / `0x1A6` / `0x1B6` | 64 / 16 / 8 |
+| `0x86` | `0x1BE` | 64 |
+
 ## PMA Allocation Notes
 
 The Custom HID OUT endpoint was removed, because the Custom HID collection is now
