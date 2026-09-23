@@ -576,6 +576,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
 | `test_usb_stack.py` | 11 | Complete AL94 stack (`usbd_conf.c`, core, composite, five classes, HID interfaces) over a fake PCD HAL, enumerated like a host. Goldens (5): configuration, device, string and report descriptors and container ID, 1P and 2P. Layout rules (6): `wTotalLength`, interface count, endpoint numbers 1 to 7, EP2 the only type mix, opened endpoints match the descriptor, PMA buffers aligned, disjoint, clear of the buffer table and inside 1 KiB, the endpoint table in `usb-endpoints.md` |
+| `test_usb_crs.py` | 5 | Real `MX_USB_PCD_Init()` / `HAL_PCD_MspInit()` against a recording RCC HAL: HSI48 locked to the USB SOF with the HAL defaults, CRS clock first; static wiring: every boot runs it, it sits in USER CODE, the driver is built, nothing else touches the CRS |
 | `test_build_config.py` | 2 | CI Makefile and `.cproject` agree on float `printf` support; no float conversion is printed without it |
 | `test_verify_firmware.py` | 6 | `scripts/verify_firmware.py` |
 
@@ -593,6 +594,7 @@ proves nothing. Measured on this tree:
 | `v1.6.2-beta.1` | `test_usb_reporter_cdc_recovery.py` | 1 of 4 fails |
 | `v1.6.2-beta.1` | `test_led_state_timeout.py` | 7 of 11 fail |
 | `v1.6.2-beta.1` | `test_reset_guard.py`, `test_recovery_stats_command.py` | Mostly errors: the module and the handler do not exist there |
+| `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
 
 In `test_usb_inflight_watchdog.py` only the tick-0 case fails behaviorally on the
 old source. The old race sat between two loads in one expression and offers no
@@ -695,6 +697,11 @@ before and after every step and keep the raw replies with the notes.
       and the matching abort counter moves by one per strand, not continuously.
 - [ ] Bus reset and re-enumeration leave every gate usable; `0x19` latency stats
       stay near 50 ms after a CDC recovery, never near the uptime.
+- [ ] CRS, after a cold boot and after a jump from the Affine bootloader: with a
+      debugger once enumerated, `CRS->CR` has CEN and AUTOTRIMEN set,
+      `CRS->CFGR` selects the USB SOF (SYNCSRC = 2), and after clearing `CRS->ISR`
+      through `CRS->ICR` it shows SYNCOKF again within a second with no ERRF.
+      Note `CRS->CR` TRIM (it starts at 64) cold and after warming the board.
 
 **Deadlines**
 

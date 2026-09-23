@@ -47,6 +47,17 @@ CDC OUT accepts older command senders and app-jump requests, but command
 responses are routed to Vendor HID IN. CDC IN should be treated as the legacy
 touch/status stream rather than a command response channel.
 
+## USB Clock
+
+The USB peripheral runs from HSI48. HSI48 is only factory trimmed, so
+`HAL_PCD_MspInit()` (USER CODE in `Core/Src/usb.c`) enables the clock recovery
+system (CRS) and locks HSI48 to the host's 1 kHz start-of-frame, with the HAL
+defaults for error limit and trim. The Affine bootloader configures the CRS as
+well, but its `HAL_DeInit()` before the jump resets APB1, CRS included. Up to
+`v1.6.2-beta.3` the application therefore ran USB on HSI48 without CRS trimming
+on every boot. Whether that caused any of the reported touch dropouts is not
+known.
+
 ## Layout Guard
 
 `tests/test_usb_stack.py` builds the real USB stack on the host and pins the
