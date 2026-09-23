@@ -47,6 +47,38 @@ CDC OUT accepts older command senders and app-jump requests, but command
 responses are routed to Vendor HID IN. CDC IN should be treated as the legacy
 touch/status stream rather than a command response channel.
 
+## Control Requests Addressed to an Endpoint
+
+`GET_STATUS`, `SET_FEATURE` and `CLEAR_FEATURE(ENDPOINT_HALT)` for an endpoint
+are answered by the USB core. After it clears a halt, the core queues the status
+stage and then passes the request on to the classes. No class here has anything
+to do on a halt clear, so the request completes normally. Class or vendor
+requests addressed to an endpoint are STALLed (Request Error), because no
+interface defines one.
+
+A standard request for an endpoint the device does not have is a Request Error
+too (USB 2.0 9.4): the core answers it before it looks anything up. That covers
+a direction the endpoint number lacks (`0x03`, `0x87`), numbers past the eight
+endpoint registers (`0x08` and up), addresses with the reserved bits 4-6 set
+(`0x12`, `0x7F`), and every endpoint but EP0 before `SET_CONFIGURATION`. Up to
+`v1.6.2-beta.3` the AL94 core passed such an address on unchecked, which
+corrupted RAM rather than just touching a register: `SET_FEATURE(ENDPOINT_HALT)`
+on `0x0A` wrote the HAL's `OUT_ep[10]`, past its eight entries, and halted the
+CDC bulk OUT `0x02`; `GET_STATUS` on `0x12` passed the in-use check of `0x02`,
+then wrote the core's `ep_out[18]`, past its sixteen, and returned those two
+bytes; `CLEAR_FEATURE(ENDPOINT_HALT)` on `0x08` re-armed EP0 OUT in the middle
+of a control transfer. Only a buggy or hostile host sends these.
+
+Up to `v1.6.2-beta.3` the composite class treated the endpoint address in
+`wIndex` as an interface number. A Windows pipe reset sends
+`CLEAR_FEATURE(ENDPOINT_HALT)`; usbser is expected to reset the CDC bulk pipes
+when a COM port is opened (not yet captured on this hardware). For the CDC bulk
+OUT `0x02` that request reached interface 2 (Vendor HID), whose handler STALLed
+EP0 after the core had queued the status stage. The halt and the data toggle
+were in fact reset, but the host saw the status stage STALL and the request
+fail. Class or vendor requests addressed to an endpoint either went unanswered
+or reached whichever interface had that number.
+
 ## USB Clock
 
 The USB peripheral runs from HSI48. HSI48 is only factory trimmed, so

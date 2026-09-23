@@ -79,6 +79,7 @@ static void USBD_GetStatus(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req);
 static void USBD_SetFeature(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req);
 static void USBD_ClrFeature(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req);
 static uint8_t USBD_GetLen(uint8_t *buf);
+static uint8_t USBD_EpAddrOpen(USBD_HandleTypeDef *pdev, uint8_t ep_addr);
 
 __weak uint8_t *USBD_GetMicrosoftOSStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *length)
 {
@@ -216,6 +217,31 @@ USBD_StatusTypeDef USBD_StdItfReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef
   return ret;
 }
 
+/* Whether wIndex names EP0 or an endpoint a class has opened. The standard
+ * endpoint requests below index the core's ep_in/ep_out[16] and the HAL's
+ * IN_ep/OUT_ep[8] with the host's address as it came: SET_FEATURE(HALT) on
+ * 0x0A wrote OUT_ep[10] and halted the CDC bulk OUT 0x02 (the HAL masks only
+ * the register number), GET_STATUS on 0x12 passed the is_used check of 0x02,
+ * then wrote and returned ep_out[18], and CLEAR_FEATURE(HALT) on 0x08 re-armed
+ * EP0 OUT in the middle of a transfer. Bits 4-6 of an endpoint address are
+ * reserved, and every opened endpoint is below 8 (tests/test_usb_stack.py). */
+static uint8_t USBD_EpAddrOpen(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
+{
+  if ((ep_addr & 0x70U) != 0U)
+  {
+    return 0U;
+  }
+  if ((ep_addr & 0x0FU) == 0U)
+  {
+    return 1U;
+  }
+  if ((ep_addr & 0x80U) == 0x80U)
+  {
+    return (pdev->ep_in[ep_addr & 0x0FU].is_used != 0U) ? 1U : 0U;
+  }
+  return (pdev->ep_out[ep_addr & 0x0FU].is_used != 0U) ? 1U : 0U;
+}
+
 /**
   * @brief  USBD_StdEPReq
   *         Handle standard usb endpoint requests
@@ -238,6 +264,13 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
       break;
 
     case USB_REQ_TYPE_STANDARD:
+      /* A request for an endpoint the device does not have is a Request Error
+       * (USB 2.0 9.4), answered before anything is indexed with it. */
+      if (USBD_EpAddrOpen(pdev, ep_addr) == 0U)
+      {
+        USBD_CtlError(pdev, req);
+        break;
+      }
       switch (req->bRequest)
       {
         case USB_REQ_SET_FEATURE:

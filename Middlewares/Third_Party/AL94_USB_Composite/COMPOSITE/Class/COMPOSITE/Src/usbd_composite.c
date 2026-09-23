@@ -329,6 +329,25 @@ static uint8_t USBD_COMPOSITE_Setup(USBD_HandleTypeDef *pdev,
     return (uint8_t)USBD_CtlSendData(pdev, USBD_ContainerIDDesc, MIN((uint16_t)sizeof(USBD_ContainerIDDesc), req->wLength));
   }
 
+  /* An endpoint-recipient request carries an endpoint address in wIndex, not
+   * an interface number, so the interface routing below misroutes it: a host
+   * pipe reset of the CDC bulk OUT 0x02 (CLEAR_FEATURE(ENDPOINT_HALT), e.g.
+   * from usbser around a COM port open) reached interface 2, the vendor HID,
+   * whose Setup STALLs it. The core forwards that request only after it has
+   * cleared the halt and queued the status stage (USBD_StdEPReq), so the STALL
+   * failed a request that had already been carried out. No class built here
+   * acts on a halt clear (their CLEAR_FEATURE cases are empty) or defines a
+   * class or vendor request for an endpoint, so those are a Request Error. */
+  if ((req->bmRequest & USB_REQ_RECIPIENT_MASK) == USB_REQ_RECIPIENT_ENDPOINT)
+  {
+    if ((req->bmRequest & USB_REQ_TYPE_MASK) == USB_REQ_TYPE_STANDARD)
+    {
+      return (uint8_t)USBD_OK;
+    }
+    USBD_CtlError(pdev, req);
+    return (uint8_t)USBD_FAIL;
+  }
+
 #if (USBD_USE_CDC_ACM == 1)
   for (uint8_t i = 0; i < USBD_CDC_ACM_COUNT; i++)
   {

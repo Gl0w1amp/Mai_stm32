@@ -10,7 +10,7 @@
  * Case 0/1 boot as 1P/2P, enumerate like a host and print what the host would
  * read (descriptors, strings, report descriptors, container ID) plus the PMA
  * layout and endpoint opens; the Python side checks those against goldens and
- * layout rules. */
+ * layout rules. Cases 2+ check how endpoint-recipient requests are answered. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,9 +74,23 @@ static void dump_events(void)
 	}
 }
 
+/* The real HAL indexes IN_ep/OUT_ep[8] with the number the core hands it:
+ * HAL_PCD_EP_SetStall does not mask an OUT address at all, the other calls
+ * alias it onto another endpoint's register. A number of 8 or more is never
+ * right, so it is counted here and lands in a scratch slot instead of being
+ * masked into range. */
+static unsigned hal_bad_endpoints;
+static PCD_EPTypeDef scratch_ep;
+
 static PCD_EPTypeDef *pcd_ep(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
 {
-	return ((ep_addr & 0x80u) != 0u) ? &hpcd->IN_ep[ep_addr & 0x7u] : &hpcd->OUT_ep[ep_addr & 0x7u];
+	uint8_t num = (uint8_t)(ep_addr & 0x7Fu);
+
+	if (num >= 8u) {
+		hal_bad_endpoints++;
+		return &scratch_ep;
+	}
+	return ((ep_addr & 0x80u) != 0u) ? &hpcd->IN_ep[num] : &hpcd->OUT_ep[num];
 }
 
 HAL_StatusTypeDef HAL_PCD_DeInit(PCD_HandleTypeDef *hpcd) { (void)hpcd; return HAL_OK; }
@@ -346,6 +360,225 @@ static int case_dump(uint8_t role)
 	return 0;
 }
 
+/* Every endpoint address the device opened (in open order), then two it does
+ * not have; returns the number of real ones. */
+static unsigned endpoint_list(uint8_t *out, unsigned *total)
+{
+	unsigned n = 0u;
+
+	for (unsigned i = 0u; i < event_count; i++) {
+		if ((events[i].kind == EV_OPEN) && ((events[i].ep & 0x7Fu) != 0u)) {
+			out[n++] = events[i].ep;
+		}
+	}
+	out[n] = 0x03u;
+	out[n + 1u] = 0x87u;
+	*total = n + 2u;
+	return n;
+}
+
+/* A host clears ENDPOINT_HALT (Windows resets a pipe this way; usbser does it
+ * on the CDC bulk pipes around a COM port open). On a real endpoint the
+ * request must complete: the halt is cleared, one zero-length status packet is
+ * queued on EP0 and nothing STALLs afterwards. For an endpoint the device does
+ * not have, the answer is the core's business, but a STALL after the status
+ * was queued is never right. */
+static int case_clear_halt_completes(void)
+{
+	uint8_t eps[16];
+	unsigned real;
+	unsigned total;
+
+	boot(1u);
+	clear_events();
+	enumerate();
+	real = endpoint_list(eps, &total);
+	CHECK(real > 0u);
+	for (unsigned i = 0u; i < total; i++) {
+		int ok;
+
+		clear_events();
+		setup(0x02u, USB_REQ_CLEAR_FEATURE, USB_FEATURE_EP_HALT, eps[i], 0u);
+		if (i < real) {
+			ok = (count_events(EV_STALL, -1) == 0u) && (count_events(EV_TX, 0x00) == 1u) &&
+					(ep0_in_len == 0u) && (count_events(EV_CLRSTALL, eps[i]) == 1u);
+		} else {
+			ok = (count_events(EV_STALL, -1) == 0u) || (count_events(EV_TX, 0x00) == 0u);
+		}
+		if (!ok) {
+			fprintf(stderr, "CLEAR_FEATURE(ENDPOINT_HALT) on 0x%02X:\n", eps[i]);
+			dump_events();
+			return 1;
+		}
+	}
+	CHECK(cdc_control_calls == 0u);
+	return 0;
+}
+
+/* The halt a host set is really gone afterwards (GET_STATUS reads it back). */
+static int case_halt_round_trip_on_cdc_out(void)
+{
+	boot(1u);
+	enumerate();
+
+	clear_events();
+	setup(0x02u, USB_REQ_SET_FEATURE, USB_FEATURE_EP_HALT, 0x02u, 0u);
+	CHECK(count_events(EV_STALL, 0x02) == 1);
+	CHECK(control_read(0x82u, USB_REQ_GET_STATUS, 0u, 0x02u));
+	CHECK((ep0_in_len == 2u) && (ep0_in[0] == 1u) && (ep0_in[1] == 0u));
+
+	clear_events();
+	setup(0x02u, USB_REQ_CLEAR_FEATURE, USB_FEATURE_EP_HALT, 0x02u, 0u);
+	CHECK(count_events(EV_STALL, -1) == 0u);
+	CHECK(count_events(EV_TX, 0x00) == 1u);
+	CHECK(control_read(0x82u, USB_REQ_GET_STATUS, 0u, 0x02u));
+	CHECK((ep0_in_len == 2u) && (ep0_in[0] == 0u) && (ep0_in[1] == 0u));
+	return 0;
+}
+
+/* No class here defines a class or vendor request addressed to an endpoint;
+ * such a request is a Request Error (STALL), never a request some interface
+ * happens to own because its number equals the endpoint address. */
+static int case_class_request_to_endpoint_stalls(void)
+{
+	uint8_t eps[16];
+	unsigned total;
+
+	boot(1u);
+	clear_events();
+	enumerate();
+	(void)endpoint_list(eps, &total);
+	for (unsigned i = 0u; i < total; i++) {
+		static const uint8_t types[] = {0x22u, 0x42u}; /* class, vendor; host-to-device */
+
+		for (unsigned t = 0u; t < 2u; t++) {
+			clear_events();
+			/* 0x22 = CDC SET_CONTROL_LINE_STATE; the old routing handed it to
+			 * the CDC for "interface" 3/4 and answered nothing for 0x8x. */
+			setup(types[t], 0x22u, 0x0003u, eps[i], 0u);
+			if ((count_events(EV_STALL, 0x80) != 1u) || (count_events(EV_TX, -1) != 0u)) {
+				fprintf(stderr, "bmRequest 0x%02X to endpoint 0x%02X:\n", types[t], eps[i]);
+				dump_events();
+				return 1;
+			}
+		}
+	}
+	CHECK(cdc_control_calls == 0u);
+	return 0;
+}
+
+/* Interface-recipient requests keep their routing: the CDC gets its line
+ * state, every HID interface answers SET_IDLE, the container ID still works. */
+static int case_interface_requests_still_route(void)
+{
+	boot(1u);
+	enumerate();
+
+	clear_events();
+	setup(0x21u, 0x22u, 0x0003u, 3u, 0u);
+	CHECK((cdc_control_calls == 1u) && (cdc_last_cmd == 0x22u));
+	CHECK((count_events(EV_STALL, -1) == 0u) && (count_events(EV_TX, 0x00) == 1u));
+
+	for (uint16_t itf = 0u; itf < 6u; itf++) {
+		if (itf == 3u || itf == 4u) {
+			continue;
+		}
+		clear_events();
+		setup(0x21u, 0x0Au, 0u, itf, 0u);
+		CHECK((count_events(EV_STALL, -1) == 0u) && (count_events(EV_TX, 0x00) == 1u));
+	}
+
+	CHECK(control_read(0xC0u, 0x21u, 0u, 6u));
+	CHECK(ep0_in_len == 24u);
+	return 0;
+}
+
+/* Endpoint addresses the device never opens: directions of an endpoint that
+ * only has the other one, numbers past the eight registers, reserved bits 4-6
+ * set. The core used to hand them on unchecked: SET_FEATURE(HALT) on 0x0A
+ * wrote OUT_ep[10] in the HAL and halted the CDC bulk OUT, GET_STATUS on 0x12
+ * wrote and returned ep_out[18], CLEAR_FEATURE(HALT) on 0x08 re-armed EP0 OUT. */
+static const uint8_t missing_eps[] = {
+	0x03u, 0x06u, 0x87u, 0x08u, 0x0Au, 0x0Fu, 0x12u, 0x7Fu, 0x88u, 0x8Au, 0x92u, 0xFFu
+};
+
+/* A Request Error and nothing else: EP0 STALLed both ways, no data or status
+ * stage, no halt set or cleared anywhere, no endpoint number the HAL cannot
+ * hold. */
+static int request_error_only(uint8_t bm, uint8_t request, uint16_t value, uint8_t ep,
+		uint16_t length)
+{
+	clear_events();
+	hal_bad_endpoints = 0u;
+	setup(bm, request, value, ep, length);
+	if ((count_events(EV_STALL, 0x80) != 1u) || (count_events(EV_STALL, 0x00) != 1u) ||
+			(count_events(EV_STALL, -1) != 2u) || (count_events(EV_CLRSTALL, -1) != 0u) ||
+			(count_events(EV_TX, -1) != 0u) || (hal_bad_endpoints != 0u)) {
+		fprintf(stderr, "request 0x%02X (bmRequest 0x%02X) to endpoint 0x%02X, %u bad HAL endpoint(s):\n",
+				request, bm, ep, hal_bad_endpoints);
+		dump_events();
+		return 1;
+	}
+	return 0;
+}
+
+static int endpoint_requests_are_request_errors(const uint8_t *eps, unsigned count)
+{
+	for (unsigned i = 0u; i < count; i++) {
+		if ((request_error_only(0x02u, USB_REQ_SET_FEATURE, USB_FEATURE_EP_HALT, eps[i], 0u) != 0) ||
+				(request_error_only(0x02u, USB_REQ_CLEAR_FEATURE, USB_FEATURE_EP_HALT, eps[i], 0u) != 0) ||
+				(request_error_only(0x82u, USB_REQ_GET_STATUS, 0u, eps[i], 2u) != 0)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Configured: every standard request for a missing endpoint is a Request Error
+ * (USB 2.0 9.4), and afterwards every real endpoint is still un-halted and the
+ * device still answers. */
+static int case_missing_endpoint_requests_when_configured(void)
+{
+	uint8_t eps[16];
+	unsigned real;
+	unsigned total;
+
+	boot(1u);
+	clear_events();
+	enumerate();
+	real = endpoint_list(eps, &total);
+	CHECK(real > 0u);
+	CHECK(endpoint_requests_are_request_errors(missing_eps, sizeof(missing_eps)) == 0);
+	CHECK(hUsbDevice.dev_state == USBD_STATE_CONFIGURED);
+	for (unsigned i = 0u; i < real; i++) {
+		CHECK(control_read(0x82u, USB_REQ_GET_STATUS, 0u, eps[i]));
+		CHECK((ep0_in_len == 2u) && (ep0_in[0] == 0u) && (ep0_in[1] == 0u));
+	}
+	for (unsigned n = 0u; n < 8u; n++) {
+		CHECK((hpcd_USB_FS.IN_ep[n].is_stall == 0u) || (n == 0u));
+		CHECK((hpcd_USB_FS.OUT_ep[n].is_stall == 0u) || (n == 0u));
+	}
+	CHECK(control_read(0x80u, USB_REQ_GET_DESCRIPTOR, (uint16_t)(USB_DESC_TYPE_DEVICE << 8), 0u));
+	CHECK(ep0_in_len == 18u);
+	return 0;
+}
+
+/* Addressed (before SET_CONFIGURATION): no endpoint but EP0 exists yet, so the
+ * CDC bulk OUT 0x02 is a Request Error too, as are the missing ones. */
+static int case_missing_endpoint_requests_when_addressed(void)
+{
+	static const uint8_t cdc_out = 0x02u;
+
+	boot(1u);
+	HAL_PCD_ResetCallback(&hpcd_USB_FS);
+	setup(0x00u, USB_REQ_SET_ADDRESS, 5u, 0u, 0u);
+	CHECK(hUsbDevice.dev_state == USBD_STATE_ADDRESSED);
+	CHECK(endpoint_requests_are_request_errors(missing_eps, sizeof(missing_eps)) == 0);
+	CHECK(endpoint_requests_are_request_errors(&cdc_out, 1u) == 0);
+	CHECK(hUsbDevice.dev_state == USBD_STATE_ADDRESSED);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -353,6 +586,12 @@ int main(int argc, char **argv)
 	switch (test) {
 	case 0: return case_dump(1u);
 	case 1: return case_dump(2u);
+	case 2: return case_clear_halt_completes();
+	case 3: return case_halt_round_trip_on_cdc_out();
+	case 4: return case_class_request_to_endpoint_stalls();
+	case 5: return case_interface_requests_still_route();
+	case 6: return case_missing_endpoint_requests_when_configured();
+	case 7: return case_missing_endpoint_requests_when_addressed();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

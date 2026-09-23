@@ -1,4 +1,4 @@
-"""USB device stack as built: descriptors and the endpoint/PMA layout.
+"""USB device stack as built: descriptors, endpoint/PMA layout, EP0 requests.
 
 No target hardware. tests/native/usb_stack_test.c compiles the complete AL94
 stack the firmware ships (usb_device.c, usbd_desc.c, core, composite class, the
@@ -13,8 +13,20 @@ The rules around them catch what AL94 does not check itself: endpoint numbers
 beyond the eight EPnR registers (the HAL masks them to 3 bits, so 0x88 would
 silently become EP0), directions sharing a register with different transfer
 types, and PMA buffers that overlap, sit on the buffer table or leave the
-1 KiB packet memory. Every goldened byte was read from this build
-(v1.6.2-beta.3).
+1 KiB packet memory. Every goldened byte was read from this build before the
+endpoint-request fix and is unchanged by it.
+
+Endpoint requests: the composite class used to route every request by
+LOBYTE(wIndex) as an interface number, so CLEAR_FEATURE(ENDPOINT_HALT) for the
+CDC bulk OUT 0x02 reached interface 2 (vendor HID), which STALLed EP0 after the
+core had already cleared the halt and queued the status stage. And the core
+indexed its own and the HAL's endpoint arrays with whatever endpoint address a
+host named: a standard request for an endpoint the device does not have
+(0x0A, 0x12, 0x7F, ...) wrote past them. It is now a Request Error. The fake
+HAL counts any endpoint number of 8 or more instead of masking it into range.
+FW_TEST_REV=v1.6.2-beta.3 fails the five endpoint-request tests that expect
+the fixes and the source check of the composite's endpoint branch; the
+goldens and layout rules pass there.
 """
 import re
 import unittest
@@ -315,6 +327,54 @@ class UsbLayoutRuleTests(unittest.TestCase):
         actual = sorted((address, "IN" if address & 0x80 else "OUT", kind)
                         for address, kind, _ in self.endpoints)
         self.assertEqual(documented, actual)
+
+
+class UsbEndpointRequestTests(unittest.TestCase):
+    def run_case(self, case):
+        proc = UsbStack.run(case)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_clear_halt_completes_on_every_endpoint(self):
+        # Fails on v1.6.2-beta.3 for 0x02: status ZLP queued, then EP0 STALLed.
+        self.run_case(2)
+
+    def test_halt_set_by_the_host_is_cleared_on_the_cdc_bulk_out(self):
+        self.run_case(3)
+
+    def test_class_and_vendor_requests_to_an_endpoint_stall(self):
+        # On v1.6.2-beta.3 such a request went unanswered or reached whichever
+        # interface had the endpoint's number.
+        self.run_case(4)
+
+    def test_interface_requests_keep_their_routing(self):
+        self.run_case(5)
+
+    def test_requests_for_missing_endpoints_are_request_errors_when_configured(self):
+        # Fails on v1.6.2-beta.3: SET_FEATURE(HALT) on 0x0A reaches the HAL as
+        # endpoint 10 (OUT_ep[10], past the array, halting the CDC bulk OUT),
+        # GET_STATUS on 0x12 answers 2 bytes read from past ep_out[16].
+        self.run_case(6)
+
+    def test_requests_for_missing_endpoints_are_request_errors_when_addressed(self):
+        # Fails on v1.6.2-beta.3: the addressed-state branch STALLs the named
+        # endpoint itself (0x0A: OUT_ep[10] again) and only EP0 IN.
+        self.run_case(7)
+
+    def test_no_class_acts_on_an_endpoint_request(self):
+        # The composite answers endpoint-recipient requests itself and never
+        # hands them to a class (usbd_composite.c). That is only right while no
+        # class does anything on a halt clear or defines a request for one of
+        # its endpoints; a class that starts to must be routed to instead.
+        for name in CLASSES[1:]:
+            text = "\n".join(source(path) for path in SOURCES if f"/Class/{name}/" in path)
+            with self.subTest(cls=name):
+                self.assertTrue(text)
+                self.assertEqual(set(re.findall(r"case USB_REQ_CLEAR_FEATURE:\s*(\S+)", text)) - {"break;"},
+                                 set())
+                self.assertNotIn("USB_REQ_RECIPIENT_ENDPOINT", text)
+        composite = source(f"{AL94}/Class/COMPOSITE/Src/usbd_composite.c")
+        self.assertRegex(composite, r"== USB_REQ_RECIPIENT_ENDPOINT\)\s*\{\s*if \(\(req->bmRequest & "
+                                    r"USB_REQ_TYPE_MASK\) == USB_REQ_TYPE_STANDARD\)\s*\{\s*return \(uint8_t\)USBD_OK;")
 
 
 if __name__ == "__main__":
