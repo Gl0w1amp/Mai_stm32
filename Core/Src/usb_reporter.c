@@ -133,6 +133,10 @@ static volatile uint8_t cdc_in_ready = 1u;
 static volatile uint8_t cdc_in_watchdog_armed = 0u;
 static volatile uint32_t cdc_in_flight_start_tick = 0u;
 static uint32_t cdc_live_last_enqueue_tick = 0u;
+/* Transport the command being dispatched came in on; its reply goes back the
+ * same way (serial_cdc_tx_enqueue_high). Command_Task stores it before each
+ * dispatch and is the only task that emits command replies. */
+static uint8_t reply_transport = SERIAL_COMMAND_TRANSPORT_VENDOR_HID;
 static usb_in_gate_t custom_hid_gate = {1u, 0u, 0u};
 static usb_in_gate_t vendor_hid_gate = {1u, 0u, 0u};
 static usb_in_gate_t keyboard_hid_gate = {1u, 0u, 0u};
@@ -1181,9 +1185,24 @@ void usb_reporter_notify_bus_reset_from_isr(void)
 	usb_bus_reset_pending = 1u;
 }
 
+void serial_reply_transport_set(uint8_t transport)
+{
+	reply_transport = transport;
+}
+
 uint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf, uint16_t len)
 {
-	/* Keep command replies off CDC IN; CDC IN is reserved for legacy/live output. */
+	/* A command reply goes back the way its command came in. Every host that
+	 * writes commands to the COM port reads the replies there (boot_test.py
+	 * --app-jump, the AffineLab C IO DLL's board-info request, the old C
+	 * config tool, touch_hid_monitor.py --cdc) and lost them while all replies
+	 * went to vendor HID IN; no host sends on the port and reads vendor HID.
+	 * Each CDC packet is one whole frame, so a reply never splits a live frame.
+	 * The legacy ASCII echoes do not come through here: they always go to the
+	 * COM port (usb_reporter_cdc_enqueue_high). */
+	if (reply_transport == SERIAL_COMMAND_TRANSPORT_CDC) {
+		return usb_reporter_cdc_enqueue_high(buf, len);
+	}
 	return usb_reporter_vendor_hid_enqueue(buf, len);
 }
 

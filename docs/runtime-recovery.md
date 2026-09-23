@@ -573,6 +573,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_reset_guard.py` | 27 | Complete `reset_guard.c` against fake RCC/IWDG/DBGMCU across simulated boots (18; the `test_real_chain_*` cases boot with `RCC->CSR` == 0 every time, as behind the bootloader); static wiring of every dead end, task loop and intentional reset (9) |
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
 | `test_cdc_live_stream.py` | 14 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; only a heartbeat on the COM port selects the binary stream, so a game's handshake and `{HALT}` next to a vendor-HID heartbeat never see `FF 01`; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
+| `test_command_transport.py` | 7 | Complete `serial_protocol.c`, `usb_reporter.c`, `serial_reports.c` and `serial_commands.c` (every handler, real dispatch) against a fake USB device: replies go back on the transport the command came in on (13 reply paths, per command, whole between binary-stream frames; vendor replies never reach the game's port); source checks of the Command_Task loop and the reply router |
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
 | `test_usb_stack.py` | 18 | Complete AL94 stack (`usbd_conf.c`, core, composite, five classes, HID interfaces) over a fake PCD HAL, enumerated like a host. Goldens (5): configuration, device, string and report descriptors and container ID, 1P and 2P. Layout rules (6): `wTotalLength`, interface count, endpoint numbers 1 to 7, EP2 the only type mix, opened endpoints match the descriptor, PMA buffers aligned, disjoint, clear of the buffer table and inside 1 KiB, the endpoint table in `usb-endpoints.md`. Endpoint requests (7): halt clear completes on every endpoint, halt round trip on `0x02`, class/vendor requests to an endpoint STALL, interface routing unchanged, `SET_FEATURE` / `CLEAR_FEATURE` / `GET_STATUS` for twelve missing endpoints (`0x03` to `0xFF`) are Request Errors when configured and when addressed (the fake HAL counts every endpoint number of 8 or more instead of masking it); a source check that no class acts on a halt clear or an endpoint request, which the composite's own answer to them relies on |
@@ -598,6 +599,7 @@ proves nothing. Measured on this tree:
 | `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_cdc_live_stream.py` | 3 of 14 fail: the `{HALT}` / `{RSET}` and handshake cases next to a vendor-HID heartbeat, the binary stream following the COM-port heartbeat |
 | `f939b4f~1` | `test_cdc_live_stream.py` | 8 of 14 fail: the three above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
+| `v1.6.2-beta.3` (`0c5a921`) | `test_command_transport.py` | 3 of 7 fail: the three marked PRE-FIX FAIL (reply routing) |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_deadline_wrap.py` | Only the COM-port hold test fails (7 subtests) |
 
 In `test_usb_inflight_watchdog.py` only the tick-0 case fails behaviorally on the
@@ -716,7 +718,12 @@ before and after every step and keep the raw replies with the notes.
       the game's start-up self-check. Only the `(....)` echoes until `{STAT}`, no
       `FF 01`; after a `{HALT}` the port stays quiet.
 - [ ] A CDC IO DLL (C v0.1.4, AffineLab C v1.1.0) still reads the `FF 01`
-      stream.
+      stream; the AffineLab DLL now logs the firmware version (its board-info
+      request is answered on the COM port) instead of "unknown" after 3 s.
+- [ ] `boot_test.py --app-jump`: the `FF 25 01 01 26` ack arrives on the COM
+      port (the script's 32-byte read with a 1 s timeout sees it only as a
+      disconnect today), the bootloader enumerates, and the Universals Hub's
+      bootloader entry and reboot still get their ack over vendor HID.
 
 **Deadlines**
 

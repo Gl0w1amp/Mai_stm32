@@ -26,10 +26,10 @@ Mouse, audio, MSC, DFU, and printer classes are disabled in this firmware.
 | `0x00` / `0x80` | OUT / IN | Control EP0 | Control | 64 bytes | USB enumeration, descriptors, and class control requests |
 | `0x81` | IN | Keyboard HID | Interrupt | 14-byte report | Keyboard/button emulation reports |
 | `0x82` | IN | Custom HID | Interrupt | 24-byte firmware payload, 25-byte host input report | Button bitmap, sequence, piggybacked 34-channel touch bitmap, and benchmark reports; usage page `0xFFCA`, usage `0x0001` |
-| `0x83` | IN | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Command responses, usage page `0xFFCA`, usage `0x0002` |
+| `0x83` | IN | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Responses to commands received on `0x01`, usage page `0xFFCA`, usage `0x0002` |
 | `0x01` | OUT | Vendor HID Command | Interrupt | 64-byte firmware report, 65-byte Windows HID report | Host command input, usage page `0xFFCA`, usage `0x0002` |
-| `0x84` | IN | CDC ACM Data | Bulk | 64 bytes | Legacy/live CDC output only |
-| `0x02` | OUT | CDC ACM Data | Bulk | 16 bytes | Compatibility command ingress and app-jump requests |
+| `0x84` | IN | CDC ACM Data | Bulk | 64 bytes | Live touch stream, legacy ASCII echoes, and responses to commands received on `0x02` |
+| `0x02` | OUT | CDC ACM Data | Bulk | 16 bytes | Compatibility command ingress, legacy ASCII commands and app-jump requests |
 | `0x85` | IN | CDC ACM Notification | Interrupt | 8 bytes | CDC serial-state/control notifications |
 | `0x86` | IN | Touch HID | Interrupt | 64-byte report | Real-time touch strength stream, usage page `0xFF00`, usage `0x0031` |
 
@@ -42,12 +42,21 @@ byte. With the current descriptor the report ID is `0`, so host buffers are
 typically 65 bytes and the firmware command frame starts at host buffer offset
 `1`.
 
-CDC ACM is still present for compatibility and for legacy/live output streams.
-CDC OUT accepts older command senders and app-jump requests, but command
-responses are routed to Vendor HID IN. CDC IN should be treated as the legacy
-touch/status stream rather than a command response channel.
+A command is answered on the transport it came in on. A command written to
+Vendor HID OUT gets its response on Vendor HID IN. A command written to the COM
+port (CDC OUT) gets it on the COM port (CDC IN): one packet that holds exactly
+the frame, with no padding, between two whole live-stream frames. Firmware
+v1.3.0 up to v1.6.2-beta.3 sent every response to Vendor HID IN, so the hosts
+that write to the COM port and read the answer there got none:
+`boot_test.py --app-jump` (the `0x25` ack), the AffineLab C IO DLL's board-info
+request, the old C configuration tool and `scripts/touch_hid_monitor.py --cdc`.
+No known host writes to the COM port and reads the response on Vendor HID.
 
-CDC IN carries the live stream (see
+Frames that are not the response to one command keep their routes: the legacy
+ASCII echoes `(....)` always go to the COM port, the `BENCHMARK_EVENT` (`0x23`)
+event to CDC IN, and the `BENCHMARK_HID_EVENT` (`0x24`) event to the Custom HID.
+
+CDC IN otherwise carries the live stream (see
 [Device Reports](communication-commands.md#device-reports-device-host)): Touch
 Scan frames after `{STAT}`, or `AUTO_SCAN` frames for a host that sends
 `HEART_BEAT` on the COM port. A heartbeat over Vendor HID never selects

@@ -48,6 +48,10 @@ def legacy_ascii_module():
         if "\nuint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf" in text:
             if "static uint8_t usb_tx_enqueue_high(" in text:
                 routing += definition(text, "static uint8_t usb_tx_enqueue_high(") + "\n"
+            # Since replies follow their command's transport, the helper routes
+            # by the transport of the binary command being dispatched.
+            routing += "\n".join(re.findall(r"^static[ \t]+uint8_t[ \t]+reply_transport\b[^;\n]*;",
+                                            text, flags=re.MULTILINE)) + "\n"
             routing += definition(text, "uint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf") + "\n"
             break
     module = "\n".join((

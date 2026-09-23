@@ -5,9 +5,11 @@ and legacy frame formats are shared across transports, but the primary command
 transport is now the Vendor HID Command interface.
 
 The device still exposes a USB CDC ACM interface for compatibility and legacy
-live output. CDC OUT accepts older command senders and app-jump requests, but
-command responses are routed to Vendor HID IN so CDC IN can remain dedicated to
-legacy/live touch output.
+live output. CDC OUT accepts older command senders and app-jump requests. A
+command is answered on the transport it came in on: Vendor HID OUT on Vendor
+HID IN, the COM port on the COM port. Firmware v1.3.0 up to v1.6.2-beta.3 sent
+every response to Vendor HID IN, so hosts that write commands to the COM port
+got none.
 
 ## Protocol Overview
 
@@ -15,11 +17,12 @@ legacy/live touch output.
 - **Vendor HID report size**: 64-byte firmware reports
 - **Windows HID buffer size**: 65 bytes, with `report[0] = 0`
 - **Compatibility interface**: USB CDC ACM OUT for old command senders and app-jump
-- **CDC IN policy**: Legacy/live output only; command responses are not sent on CDC IN
+- **CDC IN policy**: the live touch stream, the legacy ASCII echoes, and the
+  responses to commands that came in on CDC OUT, one whole frame per packet
 - **Endianness**: Little-endian for multi-byte values
 - **Direction**:
     - Host -> Device: Vendor HID OUT commands, or CDC OUT compatibility commands
-    - Device -> Host: Vendor HID IN command responses
+    - Device -> Host: command responses on the transport the command came in on
     - Device -> Host: CDC IN legacy/live touch and status streams
 
 The firmware supports two command formats:
@@ -127,8 +130,9 @@ System management and information.
 #### GET_RECOVERY_STATS (0x2C)
 
 Request: `FF 2C 00 2B`. Reply: `FF 2C 31 [49-byte payload] [CS]`, 53 bytes, sent
-as one Vendor HID report like the other stats replies. Offsets below are payload
-offsets (frame offset = payload offset + 3).
+like the other stats replies as one Vendor HID report, or as one CDC packet when
+the request came in on the COM port. Offsets below are payload offsets (frame
+offset = payload offset + 3).
 
 | Offset | Type | Field |
 |:---|:---|:---|
@@ -152,7 +156,7 @@ offsets (frame offset = payload offset + 3).
 **Versioning rule:** the frame grows by appending fields only; existing offsets
 never move. Hosts key on `layout_version`, read the fields they know, take the
 payload size from `Len` and ignore trailing bytes. The payload cannot exceed 60
-bytes because the reply must fit one 64-byte Vendor HID report.
+bytes because the reply must fit one 64-byte Vendor HID report or CDC packet.
 
 The Affine bootloader clears the MCU reset flags before it starts the
 application, so on a board the cause is derived from the retained reset-guard
@@ -267,7 +271,8 @@ without a heartbeat.
 ### Vendor HID Command Notes
 
 The Vendor HID Command interface is the preferred transport for commands and
-responses.
+responses. It answers only the commands that came in on it; a command written
+to the COM port is answered on the COM port.
 
 - Usage page: `0xFFCA`
 - Usage: `0x0002`

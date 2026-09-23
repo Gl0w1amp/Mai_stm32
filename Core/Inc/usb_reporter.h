@@ -90,6 +90,10 @@ void usb_reporter_notify_keyboard_hid_in_complete(void);
 void usb_reporter_notify_touch_hid_in_complete(void);
 void usb_reporter_notify_bus_reset_from_isr(void);
 
+/* Command replies go back on the transport their command came in on:
+ * Command_Task names it before each dispatch, serial_cdc_tx_enqueue_high()
+ * routes by it. */
+void serial_reply_transport_set(uint8_t transport);
 uint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf, uint16_t len);
 uint8_t serial_cdc_tx_enqueue_low(const uint8_t *buf, uint16_t len);
 uint32_t serial_cdc_tx_low_spaces_available(void);

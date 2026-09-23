@@ -86,6 +86,8 @@ static UBaseType_t uxQueueSpacesAvailable(QueueHandle_t q) { return (UBaseType_t
 #define TOUCH_HID_REPORT_ID 0x31u
 #define SERIAL_CMD_AUTO_SCAN 0x01u
 #define SERIAL_DEBUG_STREAM_MODE_RAW_34 1u
+#define SERIAL_COMMAND_TRANSPORT_CDC 0u
+#define SERIAL_COMMAND_TRANSPORT_VENDOR_HID 1u
 /* The CDC live stream is not under test; its frame builders produce nothing. */
 #define serial_reports_build_live_state_frame(cmd, snap, buf, len) (0u)
 #define serial_reports_build_touch_scan_frame(snap, buf, len) (0u)

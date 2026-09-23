@@ -55,7 +55,8 @@ All multi-byte values are little-endian.
 The normal command frame format is documented in
 [Communication Commands](communication-commands.md). Send diagnostics commands
 through the Vendor HID Command interface. CDC OUT remains available for older
-tools, but command responses are returned through Vendor HID IN.
+tools; a command sent there is answered on the COM port (firmware v1.3.0 up to
+v1.6.2-beta.3 answered it on Vendor HID IN instead).
 
 `GET_TOUCH_HID_STATS` uses command `0x29`.
 

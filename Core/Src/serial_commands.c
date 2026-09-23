@@ -428,8 +428,8 @@ static void handle_serial_cmd_get_recovery_stats(const serial_command_context_t 
 
 	/* Hosts key on the leading layout byte and must ignore trailing bytes they
 	 * do not know: grow this frame by appending only, never reorder. The
-	 * replies travel as one 64-byte Vendor HID report, so 60 payload bytes is
-	 * the ceiling. */
+	 * reply travels as one 64-byte Vendor HID report or CDC packet, so 60
+	 * payload bytes is the ceiling. */
 	sfb_begin(&b, SERIAL_CMD_GET_RECOVERY_STATS);
 	sfb_put_u8(&b, RECOVERY_STATS_LAYOUT_VERSION);
 	sfb_put_u8(&b, guard.last_reset_cause);
@@ -934,6 +934,8 @@ void serial_commands_process_frame(const serial_frame_t *frame,
 	ctx.len = frame->len;
 	ctx.transport = frame->transport;
 	ctx.dispatch_cycles = dispatch_cycles;
+	/* Every reply the handler emits goes back on this transport. */
+	serial_reply_transport_set(frame->transport);
 
 	for (uint8_t i = 0u; i < (uint8_t)(sizeof(serial_command_table) /
 			sizeof(serial_command_table[0])); i++) {
@@ -951,7 +953,8 @@ void serial_commands_process_legacy_ascii(const uint8_t *rxBuffer,
 
 	/* Legacy maimai command acks must echo back on the CDC serial port - the game
 	 * reads the reply there. Use usb_reporter_cdc_enqueue_high (-> CDC IN), NOT
-	 * serial_cdc_tx_enqueue_high, which routes binary command replies to Vendor HID. */
+	 * serial_cdc_tx_enqueue_high, which routes by the transport of the binary
+	 * command being dispatched (v1.3.0..v1.4.1 sent these echoes to Vendor HID). */
 	if ((rxBuffer == NULL) || (rxLen != 6u) || (rxBuffer[0] != 0x7Bu)) {
 		return;
 	}
