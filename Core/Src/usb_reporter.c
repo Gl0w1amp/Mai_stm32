@@ -32,6 +32,11 @@
 #define USB_REPORTER_KEYBOARD_REPORT_SIZE 14u
 #define USB_REPORTER_CDC_LIVE_INTERVAL_MS 2u
 #define USB_REPORTER_CDC_RETRY_GIVEUP_MS 50u
+/* A program that holds the COM port open collects the 2 ms live stream
+ * continuously; one that closed it collects nothing (usbser stops polling and
+ * the in-flight watchdog flushes each frame). Well above the stream period and
+ * the 50 ms give-up, short enough to see a game exit promptly. */
+#define USB_REPORTER_CDC_READER_WINDOW_MS 500u
 /* If a HID IN transfer is submitted but its DataIn completion never arrives
  * (bus reset / re-enumeration / peripheral fault), the endpoint's in_ready gate
  * would otherwise stay 0 forever and wedge the report path. Force-recover after
@@ -137,6 +142,10 @@ static volatile uint32_t cdc_in_flight_start_tick = 0u;
  * packet. Lets usb_reporter_reply_pending() tell a reply still on the wire from
  * a live frame. Written by the UsbTx task right before each submit. */
 static volatile uint8_t cdc_in_flight_high = 0u;
+/* Last CDC IN completion, see usb_reporter_cdc_reader_active(). Stored by the
+ * completion ISR, read as one pair with the ISR masked. */
+static volatile uint32_t cdc_reader_last_tick = 0u;
+static volatile uint8_t cdc_reader_seen = 0u;
 static uint32_t cdc_live_last_enqueue_tick = 0u;
 /* Transport the command being dispatched came in on; its reply goes back the
  * same way (serial_cdc_tx_enqueue_high). Command_Task stores it before each
@@ -980,6 +989,8 @@ void usb_reporter_reset(void)
 	cdc_in_watchdog_armed = 0u;
 	cdc_in_flight_start_tick = 0u;
 	cdc_in_flight_high = 0u;
+	cdc_reader_seen = 0u;
+	cdc_reader_last_tick = 0u;
 	cdc_live_last_enqueue_tick = 0u;
 	usb_in_gate_set_idle(&custom_hid_gate);
 	usb_in_gate_set_idle(&vendor_hid_gate);
@@ -1005,6 +1016,9 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 		uint8_t touch_scan_enabled, uint8_t benchmark_quiet)
 {
 	uint8_t bus_reset;
+
+	/* Only for its expiry latch: see usb_reporter_cdc_reader_active(). */
+	(void)usb_reporter_cdc_reader_active();
 
 	taskENTER_CRITICAL();
 	bus_reset = usb_bus_reset_pending;
@@ -1168,7 +1182,32 @@ void usb_reporter_notify_cdc_in_complete(uint8_t cdc_ch)
 		cdc_in_ready = 1u;
 		cdc_in_watchdog_armed = 0u;
 		cdc_in_flight_start_tick = 0u;
+		cdc_reader_last_tick = HAL_GetTick();
+		cdc_reader_seen = 1u;
 	}
+}
+
+/* A CDC IN completion within the window: a program holds the COM port open and
+ * reads it. The hardware cannot tell more (DTR is not reliable: the game's .NET
+ * SerialPort does not raise it). Latched like the heartbeat hold: the elapsed
+ * time is unsigned, so a completion 2^32 ms old would look fresh again, and
+ * UsbTx_Task calls this every pass to clear the latch long before that. */
+uint8_t usb_reporter_cdc_reader_active(void)
+{
+	uint8_t active = 0u;
+	uint32_t primask = critical_section_enter();
+
+	if (cdc_reader_seen != 0u) {
+		if ((uint32_t)(HAL_GetTick() - cdc_reader_last_tick) <
+				USB_REPORTER_CDC_READER_WINDOW_MS) {
+			active = 1u;
+		} else {
+			cdc_reader_seen = 0u;
+		}
+	}
+	critical_section_exit(primask);
+
+	return active;
 }
 
 /* Whether a reply queued on `transport` is still on its way: in the queue, held

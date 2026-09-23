@@ -19,13 +19,14 @@ any transport still picked the binary stream. {RSET}, {HALT} and the ratio /
 sensitivity commands clear touch scan, so a game that holds the port open next
 to the Rust IO DLL (setup C) got FF 01 frames every 2 ms through its whole
 handshake and after every {HALT}. Now only a heartbeat that came in on the COM
-port picks the binary stream.
+port picks the binary stream. With it: a heartbeat or the game's {RSET} {HALT}
+{STAT} ends debug mode, which silenced the port.
 
 FW_TEST_REV=<git rev> runs the same fixture against a committed revision (the
 file layout it needs exists from v1.5.0 on). Measured: on 0c5a921 exactly the
-cases marked "second" fail (3 of 14); on f939b4f~1 the ones marked "first" fail
-as well, and so does the unknown-case check, which builds through case 0 (8 of
-14). The others pin behaviour the fixes had to keep (the CDC IO DLLs, the game
+cases marked "second" fail (4 of 15); on f939b4f~1 the ones marked "first" fail
+as well, and so does the unknown-case check, which builds through case 0 (9 of
+15). The others pin behaviour the fixes had to keep (the CDC IO DLLs, the game
 alone, the gating) and pass there too.
 """
 import re
@@ -43,12 +44,14 @@ HEADERS = ("Core/Inc/input_snapshot.h", "Core/Inc/byte_pack.h",
            "Core/Inc/usb_reporter.h")
 
 
-# Spliced where the revision has them (the COM-port hold came with the fix of
-# the second defect), in definition order.
+# Spliced where the revision has them (the COM-port hold and the debug-mode
+# exit came with the fix of the second defect), in definition order.
 HOLD_HELPERS = ("static void heart_beat_hold_refresh(volatile uint32_t *deadline_ms,",
                 "static uint8_t heart_beat_hold_active(volatile uint32_t *deadline_ms,")
-CDC_HOLD = ("static void heart_beat_cdc_refresh(void)",
-            "uint8_t heart_beat_cdc_active(void)")
+CDC_HOLD_AND_DEBUG_EXIT = ("static void heart_beat_cdc_refresh(void)",
+                           "uint8_t heart_beat_cdc_active(void)",
+                           "static void serial_debug_mode_leave(void)",
+                           "static void serial_debug_mode_end_for_game(void)")
 
 
 def live_stream_module():
@@ -71,7 +74,7 @@ def live_stream_module():
         "void heart_beat_refresh(void)",
         "uint8_t heart_beat_active(void)",
     )]
-    parts += [function(commands, signature) for signature in CDC_HOLD
+    parts += [function(commands, signature) for signature in CDC_HOLD_AND_DEBUG_EXIT
               if signature in commands]
     parts += [function(commands, signature) for signature in (
         "static void handle_serial_cmd_heart_beat(const serial_command_context_t *ctx)",
@@ -146,6 +149,10 @@ class CdcLiveStreamTests(unittest.TestCase):
     # PRE-FIX FAIL (first, second)
     def test_binary_stream_follows_the_com_port_heartbeat_only(self):
         self.run_case(11)
+
+    # PRE-FIX FAIL (first, second)
+    def test_heartbeat_or_game_start_command_ends_debug_mode(self):
+        self.run_case(12)
 
     def test_fixture_rejects_an_unknown_case(self):
         self.run_case(0)  # builds (or reuses) the fixture with the right defines

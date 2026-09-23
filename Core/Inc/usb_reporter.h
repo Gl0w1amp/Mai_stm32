@@ -90,6 +90,9 @@ void usb_reporter_notify_keyboard_hid_in_complete(void);
 void usb_reporter_notify_touch_hid_in_complete(void);
 void usb_reporter_notify_bus_reset_from_isr(void);
 
+/* A program collected CDC IN within the last 500 ms: something reads the COM
+ * port. Also keeps its expiry latched, so UsbTx_Task calls it every pass. */
+uint8_t usb_reporter_cdc_reader_active(void);
 /* A command reply queued on `transport` (serial_command_transport_t) has not
  * left yet: still queued, held for its endpoint, or waiting for its IN
  * completion. Command_Task only; see the definition. */

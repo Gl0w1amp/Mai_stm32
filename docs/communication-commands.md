@@ -89,15 +89,50 @@ Configure touch sensor parameters and read raw data.
 | `0x06` | `WRITE_MONO_THRESHOLD` | 3 bytes (`idx`, `val_L`, `val_H`) | `FF 06 01 01 [CS]` | Write threshold for sensor `idx`. |
 | `0x07` | `READ_TOUCH_SHEET` | None | `FF 07 22 [34 bytes] [CS]` | Read the 34-entry logical-to-physical touch mapping table. |
 | `0x08` | `WRITE_TOUCH_SHEET` | 34 bytes | `FF 08 01 01 [CS]` | Write the logical-to-physical mapping. The payload must be a permutation of `0..33`; duplicate or missing physical channels are rejected. |
-| `0x09` | `TO_DEBUG_MODE` | Optional 1 byte (`mode`) | `FF 09 01 [ok] [CS]` then `FF 09 02 02 [capsense_data_ready] [CS]` on success | Enable VOFA/debug streaming. Omitting `mode` keeps the legacy single-channel focus stream. `mode=0` selects the legacy focus stream, while `mode=1` selects RAW JustFloat streaming for all 34 `Touch.channel_raw[]` values at once. |
+| `0x09` | `TO_DEBUG_MODE` | Optional 1 byte (`mode`) | `FF 09 01 [ok] [CS]` | Enable VOFA/debug streaming. Omitting `mode` keeps the legacy single-channel focus stream. `mode=0` selects the legacy focus stream, while `mode=1` selects RAW JustFloat streaming for all 34 `Touch.channel_raw[]` values at once. **Refused during a game session** (`ok=0`, nothing changes), see [Debug mode and game sessions](#debug-mode-and-game-sessions). |
 | `0x0A` | `SET_DEBUG_CHANNEL` | 1 byte (`channel`) | `FF 0A 02 [channel] [ok] [CS]` | Select the logical touch channel (0-33) used by the legacy single-channel VOFA/debug stream. |
-| `0x0B` | `EXIT_DEBUG_MODE` | None | `FF 0B 01 01 [CS]` | Exit VOFA/debug streaming and return to the normal runtime/report path without rebooting the board. |
+| `0x0B` | `EXIT_DEBUG_MODE` | None | `FF 0B 01 01 [CS]` | Exit VOFA/debug streaming and return to the normal runtime/report path without rebooting the board. A game session starting also ends debug mode, without this reply. When debug mode is already off it only replies: the button LEDs keep their mode. |
 | `0x12` | `READ_DELAY_SETTING` | 1 byte (`idx`) | `FF 12 02 [idx] [val] [CS]` | Read delay setting `idx` (0-1). |
 | `0x13` | `WRITE_DELAY_SETTING` | 2 bytes (`idx`, `val`) | `FF 13 01 [idx] [CS]` | Write delay setting `idx`. |
 
 Commands `0x17` and `0x1C`-`0x20` belonged to the removed on-device calibration
 subsystem and are not accepted by the current firmware. Use the raw-34 debug
 stream plus `WRITE_MONO_THRESHOLD` / `WRITE_TOUCH_SHEET` from host tooling.
+
+#### Debug mode and game sessions
+
+Debug mode stops what a game reads: `mode=1` (RAW_34) stops the Custom HID
+button/touch report (MI_01) the IO DLLs play on, every debug mode silences the
+CDC live stream, and the button LEDs drop host control for the local mode.
+`TO_DEBUG_MODE` is therefore refused (`FF 09 01 00 [CS]`, no state change) while
+a game session uses the controller:
+
+- a `HEART_BEAT` from any transport arrived within the last 300 ms (an IO DLL is
+  loaded), or
+- touch scan is on (`{STAT}`) and a program collected CDC IN within the last
+  500 ms (a game opened the COM port itself and reads its touch there). Touch
+  scan alone does not count, because it stays on after the game exits. A
+  `TO_DEBUG_MODE` that came in on the COM port is exempt from this second rule:
+  Windows opens a COM port exclusively, so its sender is the one reading it.
+
+So the debug view works again about half a second after the game has exited.
+A game session that starts while the board is in debug mode ends it with the
+restore of `EXIT_DEBUG_MODE` but without its reply: any `HEART_BEAT`, or
+`{RSET}`, `{HALT}` or `{STAT}` on the COM port. Firmware up to v1.6.2-beta.3
+accepted `TO_DEBUG_MODE` at any time and kept debug mode until `EXIT_DEBUG_MODE`.
+Hosts must treat `ok=0` as "close the game first", not as a transport error.
+
+The host that opened debug mode is not told when a game ends it; its debug
+stream just stops (the RAW_34 reports on the Custom HID, or the focus frames).
+It should treat a second or so without them as "debug mode was ended". An
+`EXIT_DEBUG_MODE` it sends afterwards still gets `ok=1` and changes nothing, so
+it no longer takes the button LEDs from the game; up to v1.6.2-beta.3 every
+`EXIT_DEBUG_MODE` reset them to the local mode.
+
+The rule also covers the single-channel focus stream (`mode=0`) that VOFA+
+reads on a free COM port: while an IO DLL heartbeats, even over Vendor HID
+only, `TO_DEBUG_MODE` is refused and a heartbeat ends focus mode. Close the IO
+DLL to tune thresholds live.
 
 ### System Commands
 
@@ -106,7 +141,7 @@ System management and information.
 | Cmd  | Name | Payload | Response | Description |
 |:-----|:-----|:--------|:---------|:------------|
 | `0x10` | `RESET` | None | `FF 10 01 01 [CS]` | Software reset (MCU reboot) once the ack has left, see [Reset timing](#reset-timing). |
-| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed. Only a heartbeat sent **on the COM port** refreshes the window that makes CDC carry periodic `AUTO_SCAN` reports (unless touch scan is enabled, `{STAT}`); one over Vendor HID leaves the COM port alone (see Device Reports below). |
+| `0x11` | `HEART_BEAT` | None | None | Compatibility keepalive. Refreshes the 300 ms host-active window: while it is open the normal key mapping of the keyboard HID is suppressed and `TO_DEBUG_MODE` is refused; it also ends debug mode. Only a heartbeat sent **on the COM port** refreshes the window that makes CDC carry periodic `AUTO_SCAN` reports (unless touch scan is enabled, `{STAT}`); one over Vendor HID leaves the COM port alone (see Device Reports below). |
 | `0x1A` | `GET_CONTROLLER_ROLE` | None | `FF 1A 03 [role] [pid_L] [pid_H] [CS]` | Read the persisted controller role. `role=1` means 1P, `role=2` means 2P. The returned PID matches the active USB identity. |
 | `0x1B` | `SET_CONTROLLER_ROLE` | 1 byte (`role`) | `FF 1B 02 [role] [ok] [CS]` | Set controller role to 1P (`1`) or 2P (`2`). On success the role is saved to Flash and the MCU reboots, once the ack has left, so USB re-enumerates with the matching PID. |
 | `0x21` | `JUMP_TO_DFU` | None | `FF 21 01 01 [CS]` | Jump to System Bootloader (DFU mode) once the ack has left. |
@@ -322,9 +357,9 @@ These commands start with `{` (`0x7B`) and are 6 bytes long. They are primarily 
 
 | Command | Description | Response |
 |:--------|:------------|:---------|
-| `{STAT}` | Enable Touch Scan reporting (sets `touch_scan_flag = 1`). | None |
-| `{HALT}` | Legacy compatibility command. Sets `touch_scan_flag = 0`. | None |
-| `{RSET}` | Clears the `Touch Scan Flag`. | None |
+| `{STAT}` | Enable Touch Scan reporting (sets `touch_scan_flag = 1`). Also ends debug mode. | None |
+| `{HALT}` | Legacy compatibility command. Sets `touch_scan_flag = 0`. Also ends debug mode. | None |
+| `{RSET}` | Clears the `Touch Scan Flag`. Also ends debug mode. | None |
 | `{R...}` | Player 2 commands (e.g., `{Rrat}`, `{Rsen}`).<br>Currently placeholders, echoes command. | `(R...)` |
 | `{L...}` | Player 1 commands (e.g., `{Lrat}`, `{Lsen}`).<br>Currently placeholders, echoes command. | `(L...)` |
 

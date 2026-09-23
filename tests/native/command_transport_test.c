@@ -1,5 +1,6 @@
-/* Host-native fixture for the command transports: where a command's reply goes
- * and when a reset/jump command resets. No target hardware is involved.
+/* Host-native fixture for the command transports: where a command's reply goes,
+ * when a reset/jump command resets, and when debug mode is allowed. No target
+ * hardware is involved.
  *
  * Real firmware spliced in below: the complete serial_protocol.c (byte-stream
  * parser, command queue), usb_reporter.c (queues, IN endpoints, live stream),
@@ -805,6 +806,229 @@ static int case_bootloader_jump_over_cdc_with_the_stream_running(void)
 	return 0;
 }
 
+/* ---- item 4: debug mode during a game session ------------------------------ */
+static int debug_reply(int transport, int from)
+{
+	int at = (transport == CDC) ? cdc_reply(from, SERIAL_CMD_TO_DEBUG_MODE) :
+			vendor_reply(from, SERIAL_CMD_TO_DEBUG_MODE);
+
+	if (at < 0) {
+		return -1;
+	}
+	return (transport == CDC) ? cdc_log[at].data[3] : vendor_log[at].data[3];
+}
+
+/* Enter debug mode the way the Hub does (vendor HID, RAW_34) and return ok. */
+static int hub_enters_debug(uint8_t mode)
+{
+	int mark = vendor_count;
+
+	host_sends(HID, SERIAL_CMD_TO_DEBUG_MODE, &mode, 1u);
+	run(3u);
+	return debug_reply(HID, mark);
+}
+
+static int refused_without_a_trace(void)
+{
+	int customs = custom_sends;
+
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_RAW_34) == 0);
+	CHECK(debug_flag == 0u);
+	CHECK(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_FOCUS);
+	CHECK((led_mode_sets == 0) && (raw_debug_resets == 0));
+	run(20u);
+	CHECK(custom_sends >= customs + 18);	/* MI_01 keeps flowing */
+	return 0;
+}
+
+/* THE DEFECT. An IO DLL heartbeats (the Rust one over vendor HID): TO_DEBUG_MODE
+ * RAW_34 stopped the MI_01 report it plays on, and any debug mode forced the
+ * LEDs to DIAGNOSTIC. Now refused: ok=0 and nothing changes. */
+static int case_debug_refused_during_an_io_dll_session(void)
+{
+	for (int t = 0; t < 2; t++) {
+		world_reset(1000u);
+		heartbeats_start((t == 0) ? HID : CDC);
+		run(150u);
+		CHECK(refused_without_a_trace() == 0);
+	}
+	return 0;
+}
+
+/* THE DEFECT, direct mode: the game opened the COM port, sent {STAT} and reads
+ * its ASCII frames. Refused while it reads, and for the reader window after
+ * the port goes quiet (the game exits without {HALT}: touch scan stays on). */
+static int case_debug_refused_while_a_game_reads_the_port(void)
+{
+	world_reset(1000u);
+	host_writes(CDC, (const uint8_t *)"{STAT}", 6u);
+	run(200u);
+	CHECK(refused_without_a_trace() == 0);
+
+	ep_unpolled[EP_CDC] = 1;	/* the game closes the port */
+	run(100u);
+	CHECK(touch_scan_flag == 1u);
+	CHECK(refused_without_a_trace() == 0);
+	return 0;
+}
+
+/* After the game: its heartbeats are gone and nobody has read the COM port for
+ * longer than the reader window. The Hub's debug view works again, although
+ * touch scan is still on. Also true of the old code. */
+static int case_debug_accepted_once_the_game_has_gone(void)
+{
+	world_reset(1000u);
+	heartbeats_start(HID);
+	host_writes(CDC, (const uint8_t *)"{STAT}", 6u);
+	run(300u);
+	hb_period = 0u;
+	ep_unpolled[EP_CDC] = 1;
+	run(600u);
+	CHECK(touch_scan_flag == 1u);
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_RAW_34) == 1);
+	CHECK(debug_flag == 1u);
+	CHECK(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34);
+	CHECK((led_mode_sets == 1) && (raw_debug_resets == 1));
+	return 0;
+}
+
+/* A tool that owns the COM port asks there, while it reads a touch stream a
+ * game left switched on: a COM port opens exclusively, so no game reads it.
+ * Accepted. Also true of the old code (whose reply went to vendor HID). */
+static int case_debug_over_the_com_port_is_its_owner_asking(void)
+{
+	uint8_t mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
+	int mark;
+
+	world_reset(1000u);
+	host_writes(CDC, (const uint8_t *)"{STAT}", 6u);
+	run(200u);
+	mark = cdc_count;
+	host_sends(CDC, SERIAL_CMD_TO_DEBUG_MODE, &mode, 1u);
+	run(3u);
+	CHECK(debug_flag == 1u);
+	CHECK((debug_reply(CDC, mark) == 1) || (debug_reply(HID, 0) == 1));
+	return 0;
+}
+
+static int left_debug_mode_quietly(int vendor_mark, int cdc_mark)
+{
+	CHECK(debug_flag == 0u);
+	CHECK(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_FOCUS);
+	CHECK(raw_debug_resets == 2);		/* entry and exit */
+	CHECK((led_mode_sets == 2) && (led_mode_last == LED_MODE_AUTO));
+	CHECK(vendor_reply(vendor_mark, SERIAL_CMD_EXIT_DEBUG_MODE) == -1);
+	CHECK(cdc_reply(cdc_mark, SERIAL_CMD_EXIT_DEBUG_MODE) == -1);
+	return 0;
+}
+
+/* THE DEFECT. The Hub left the board in debug mode and a game session starts:
+ * a heartbeat ends debug mode with EXIT_DEBUG_MODE's restore and no reply, and
+ * MI_01 comes back. */
+static int case_heartbeat_ends_debug_mode(void)
+{
+	int vendor_mark;
+	int customs;
+
+	world_reset(1000u);
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_RAW_34) == 1);
+	run(20u);
+	customs = custom_sends;
+	run(20u);
+	CHECK(custom_sends == customs);		/* RAW_34 holds MI_01 */
+	vendor_mark = vendor_count;
+	heartbeats_start(HID);
+	run(3u);
+	CHECK(left_debug_mode_quietly(vendor_mark, cdc_count) == 0);
+	customs = custom_sends;
+	run(20u);
+	CHECK(custom_sends >= customs + 18);
+	return 0;
+}
+
+/* THE DEFECT, direct mode: the game's {RSET}, {HALT} or {STAT} ends debug mode
+ * the same way. Its ratio/sensitivity commands do not (only after one of the
+ * three can they come). */
+static int case_game_start_commands_end_debug_mode(void)
+{
+	static const char *const starts[3] = {"{RSET}", "{HALT}", "{STAT}"};
+	int vendor_mark;
+	int cdc_mark;
+
+	for (int i = 0; i < 3; i++) {
+		world_reset(1000u);
+		CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_FOCUS) == 1);
+		vendor_mark = vendor_count;
+		cdc_mark = cdc_count;
+		host_writes(CDC, (const uint8_t *)starts[i], 6u);
+		run(3u);
+		CHECK(left_debug_mode_quietly(vendor_mark, cdc_mark) == 0);
+	}
+	world_reset(1000u);
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_FOCUS) == 1);
+	host_writes(CDC, (const uint8_t *)"{LAr2}", 6u);
+	run(3u);
+	CHECK(debug_flag == 1u);
+	return 0;
+}
+
+/* EXIT_DEBUG_MODE itself, and a heartbeat outside debug mode, are unchanged:
+ * the one restores and replies ok, the other leaves the LED mode alone. */
+static int case_exit_debug_mode_and_plain_heartbeats_are_unchanged(void)
+{
+	int mark;
+
+	world_reset(1000u);
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_RAW_34) == 1);
+	mark = vendor_count;
+	host_sends(HID, SERIAL_CMD_EXIT_DEBUG_MODE, NULL, 0u);
+	run(3u);
+	CHECK(vendor_reply(mark, SERIAL_CMD_EXIT_DEBUG_MODE) >= 0);
+	CHECK(vendor_log[vendor_reply(mark, SERIAL_CMD_EXIT_DEBUG_MODE)].data[3] == 1u);
+	CHECK(debug_flag == 0u);
+	CHECK((led_mode_sets == 2) && (led_mode_last == LED_MODE_AUTO));
+
+	world_reset(1000u);
+	heartbeats_start(HID);
+	run(500u);
+	CHECK((led_mode_sets == 0) && (raw_debug_resets == 0));
+	return 0;
+}
+
+/* THE DEFECT. The Hub opened its RAW view, then a game session ended debug mode
+ * and took the button LEDs under host control; nothing tells the Hub. When its
+ * view closes it still sends EXIT_DEBUG_MODE, which forced the LEDs back to
+ * the local mode in the middle of the game. Now it gets its ok and nothing
+ * changes; the same when debug mode was never on. */
+static int case_late_exit_debug_mode_changes_nothing(void)
+{
+	int mark;
+	int at;
+
+	world_reset(1000u);
+	mark = vendor_count;
+	host_sends(HID, SERIAL_CMD_EXIT_DEBUG_MODE, NULL, 0u);
+	run(3u);
+	CHECK((at = vendor_reply(mark, SERIAL_CMD_EXIT_DEBUG_MODE)) >= 0);
+	CHECK(vendor_log[at].data[3] == 1u);
+	CHECK((led_mode_sets == 0) && (raw_debug_resets == 0));
+
+	world_reset(1000u);
+	CHECK(hub_enters_debug(SERIAL_DEBUG_STREAM_MODE_RAW_34) == 1);
+	heartbeats_start(HID);
+	run(150u);
+	CHECK(left_debug_mode_quietly(0, 0) == 0);
+	mark = vendor_count;
+	host_sends(HID, SERIAL_CMD_EXIT_DEBUG_MODE, NULL, 0u);
+	run(3u);
+	CHECK((at = vendor_reply(mark, SERIAL_CMD_EXIT_DEBUG_MODE)) >= 0);
+	CHECK(vendor_log[at].data[3] == 1u);
+	CHECK((led_mode_sets == 2) && (raw_debug_resets == 2));
+	CHECK(debug_flag == 0u);
+	CHECK(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_FOCUS);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -817,6 +1041,14 @@ int main(int argc, char **argv)
 	case 10: return case_reset_follows_the_ack();
 	case 11: return case_uncollected_ack_still_resets_within_the_old_delay();
 	case 12: return case_bootloader_jump_over_cdc_with_the_stream_running();
+	case 20: return case_debug_refused_during_an_io_dll_session();
+	case 21: return case_debug_refused_while_a_game_reads_the_port();
+	case 22: return case_debug_accepted_once_the_game_has_gone();
+	case 23: return case_debug_over_the_com_port_is_its_owner_asking();
+	case 24: return case_heartbeat_ends_debug_mode();
+	case 25: return case_game_start_commands_end_debug_mode();
+	case 26: return case_exit_debug_mode_and_plain_heartbeats_are_unchanged();
+	case 27: return case_late_exit_debug_mode_changes_nothing();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

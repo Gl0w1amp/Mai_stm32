@@ -40,6 +40,17 @@ uint8_t usb_reporter_vendor_hid_enqueue(const uint8_t *buf, uint16_t len)
 volatile uint8_t touch_scan_flag = 0;
 uint8_t player = 1;
 
+/* {STAT} {HALT} {RSET} also end debug mode; it stays off in this fixture, so
+ * what leaving it would touch is only stubbed. */
+volatile uint8_t debug_flag = 0;
+volatile uint8_t debug_stream_mode = 0;
+#define LED_MODE_AUTO 0u
+static uint32_t HAL_GetTick(void) { return 0u; }
+static void mai2_hid_raw_debug_reset(void) {}
+static uint8_t LED_StateLock(void) { return 1u; }
+static void LED_StateUnlock(void) {}
+static uint8_t LED_SetMode(uint8_t mode, uint32_t now) { (void)mode; (void)now; return 1u; }
+
 /* FIRMWARE_MODULE */
 
 /* CDC_Receive() -> ISR ring; Command_Task() -> drain, parse, queue, dispatch. */

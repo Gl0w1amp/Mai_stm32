@@ -68,7 +68,7 @@ extern volatile uint32_t benchmark_event_sequence;
 extern volatile uint8_t benchmark_event_transport;
 extern volatile uint8_t touch_scan_flag;
 
-/* Heartbeat from any transport: suppresses the key mapping. */
+/* Heartbeat from any transport: suppresses the key mapping, refuses debug mode. */
 static volatile uint32_t heart_beat_deadline_ms = 0;
 static volatile uint8_t heart_beat_armed = 0;
 /* Heartbeat that came in on the COM port: the only one that picks the binary
@@ -173,6 +173,49 @@ static void serial_wait_ack_sent(uint8_t transport, uint32_t limit_ms)
 		osDelay(((limit_ms - elapsed) < ACK_READ_GRACE_MS) ?
 				(limit_ms - elapsed) : ACK_READ_GRACE_MS);
 	}
+}
+
+/* EXIT_DEBUG_MODE without its reply. Leaving debug mode returns the device to
+ * normal operation without forcing a USB disconnect/re-enumeration cycle. */
+static void serial_debug_mode_leave(void)
+{
+	debug_flag = 0u;
+	debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
+	mai2_hid_raw_debug_reset();
+	if (LED_StateLock() != 0u) {
+		(void)LED_SetMode(LED_MODE_AUTO, HAL_GetTick());
+		LED_StateUnlock();
+	}
+}
+
+/* Debug mode stops what a game reads: RAW_34 stops the MI_01 button/touch
+ * report the IO DLL plays on, and every debug mode silences the live stream on
+ * the COM port. A game session that starts while the board is in debug mode (a
+ * heartbeat, or the game's {RSET} {HALT} {STAT} on the COM port) ends it. No
+ * reply: nobody asked for one; the host that opened debug mode only sees its
+ * debug stream stop. EXIT_DEBUG_MODE uses it too, so a late one from that host
+ * changes nothing. */
+static void serial_debug_mode_end_for_game(void)
+{
+	if (debug_flag != 0u) {
+		serial_debug_mode_leave();
+	}
+}
+
+/* A game session uses the controller: an IO DLL heartbeats (any transport), or
+ * a game opened the COM port itself and reads its touch frames there.
+ * touch_scan_flag alone does not show the latter, it outlives the game
+ * (closing the port does not clear it); a program collecting CDC IN does. A
+ * command that came in on the COM port was written by the port's one owner
+ * (Windows opens a COM port exclusively), so no game reads the port then. */
+static uint8_t serial_game_session_active(uint8_t transport)
+{
+	if (heart_beat_active() != 0u) {
+		return 1u;
+	}
+	return (uint8_t)((touch_scan_flag != 0u) &&
+			(transport != SERIAL_COMMAND_TRANSPORT_CDC) &&
+			(usb_reporter_cdc_reader_active() != 0u));
 }
 
 static void handle_serial_cmd_led(const serial_command_context_t *ctx)
@@ -776,6 +819,7 @@ static void handle_serial_cmd_heart_beat(const serial_command_context_t *ctx)
 		heart_beat_cdc_refresh();
 	}
 	heart_beat_refresh();
+	serial_debug_mode_end_for_game();
 	return;
 }
 
@@ -791,6 +835,12 @@ static void handle_serial_cmd_to_debug_mode(const serial_command_context_t *ctx)
 		(rxBuffer[3] <= SERIAL_DEBUG_STREAM_MODE_RAW_34)){
 		requested_mode = rxBuffer[3];
 		ok = 1u;
+	}
+	/* Debug mode would freeze what the game reads (see
+	 * serial_debug_mode_end_for_game): refused, ok=0 and nothing changes,
+	 * while a game session uses the controller. */
+	if ((ok != 0u) && (serial_game_session_active(ctx->transport) != 0u)) {
+		ok = 0u;
 	}
 
 	if (ok != 0u) {
@@ -830,16 +880,12 @@ static void handle_serial_cmd_exit_debug_mode(const serial_command_context_t *ct
 		return;
 	}
 
-	/* Leaving debug mode should return the device to normal operation
-	 * without forcing a USB disconnect/re-enumeration cycle.
-	 */
-	debug_flag = 0u;
-	debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_FOCUS;
-	mai2_hid_raw_debug_reset();
-	if (LED_StateLock() != 0u) {
-		(void)LED_SetMode(LED_MODE_AUTO, HAL_GetTick());
-		LED_StateUnlock();
-	}
+	/* Restores only while debug mode is on. A game session may have ended it
+	 * already and taken the button LEDs under host control since; the Hub
+	 * does not see that and still sends this when its debug view closes, and
+	 * the restore handed the LEDs back to the local mode in the middle of the
+	 * game. The reply is ok either way: debug mode is off. */
+	serial_debug_mode_end_for_game();
 	{
 		uint8_t one = 1u;
 		serial_reply_emit(SERIAL_CMD_EXIT_DEBUG_MODE, &one, 1u);
@@ -990,16 +1036,21 @@ void serial_commands_process_legacy_ascii(const uint8_t *rxBuffer,
 		return;
 	}
 
+	/* {STAT}, {HALT} and {RSET} are a game at work on the port: they also end
+	 * debug mode (serial_debug_mode_end_for_game). */
 	switch (rxBuffer[1]) {
 	case 0x53:
 		touch_scan_flag = 1u;
+		serial_debug_mode_end_for_game();
 		break;
 	case 0x48:
 		touch_scan_flag = 0u;
+		serial_debug_mode_end_for_game();
 		break;
 	case 0x52:
 		touch_scan_flag = 0u;
 		if (rxBuffer[3] == 0x45u) {
+			serial_debug_mode_end_for_game();
 			break;
 		} else if (rxBuffer[3] == 0x72u) {
 			player = 2u;

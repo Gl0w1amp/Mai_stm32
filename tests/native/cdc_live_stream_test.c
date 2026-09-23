@@ -18,7 +18,9 @@
  * The handler is told the transport: a heartbeat on the COM port also clears
  * touch scan (the port's owner reads FF 01 frames) and alone selects the FF 01
  * stream, one over vendor HID does neither. Heartbeats come over vendor HID here
- * unless a case says otherwise. */
+ * unless a case says otherwise. A heartbeat and {STAT} {HALT} {RSET} also end
+ * debug mode on revisions that have that, so the real helpers come along;
+ * leaving debug mode touches the LED engine and the raw-debug HID, stubbed. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -204,14 +206,21 @@ static uint8_t USBD_HID_Keybaord_SendReport(USBD_HandleTypeDef *d, uint8_t *b, u
 	return status;
 }
 
+/* Debug mode, as the Hub sets it (TO_DEBUG_MODE writes these two). */
+volatile uint8_t debug_flag;
+volatile uint8_t debug_stream_mode;
+#define LED_MODE_AUTO 0u
+static void mai2_hid_raw_debug_reset(void) {}
+static uint8_t LED_StateLock(void) { return 1u; }
+static void LED_StateUnlock(void) {}
+static uint8_t LED_SetMode(uint8_t mode, uint32_t now) { (void)mode; (void)now; return 1u; }
+
 /* FIRMWARE_MODULE */
 
 /* ---- test world -------------------------------------------------------- */
 #define HB_PERIOD_MS 100u	/* AFFINE_HEARTBEAT_INTERVAL_MS of the IO DLLs */
 
 static input_snapshot_t fake_snapshot;
-static uint8_t debug_flag;
-static uint8_t debug_stream_mode;
 static uint8_t benchmark_quiet;
 static uint32_t hb_period;	/* 0 = no host sends heartbeats */
 static uint8_t hb_on_com_port;	/* 1 = the heartbeat sender owns the COM port */
@@ -292,6 +301,29 @@ static void heartbeats_start(void)
 {
 	hb_period = HB_PERIOD_MS;
 	hb_last = tick - HB_PERIOD_MS;
+}
+
+/* One heartbeat now, then none until heartbeats_resume(): a window of up to
+ * 200 ms stays inside the 300 ms hold without a heartbeat landing in it (a
+ * heartbeat also ends debug mode). */
+static uint32_t heartbeats_pause(void)
+{
+	uint32_t period = hb_period;
+
+	if (period != 0u) {
+		heartbeat();
+		hb_last = tick;
+		hb_period = 0u;
+	}
+	return period;
+}
+
+static void heartbeats_resume(uint32_t period)
+{
+	if (period != 0u) {
+		hb_period = period;
+		hb_last = tick - period;
+	}
 }
 
 /* The program that owns the COM port writes a legacy ASCII command. */
@@ -551,11 +583,13 @@ static int case_halt_and_rset_leave_the_port_quiet(void)
  * the binary one alone. All unchanged, so this case passes on older revisions
  * too - which is why it never looks at the frame kind of "both". The binary
  * stream's host is a CDC IO DLL (heartbeats on the port), the other heartbeat
- * one over vendor HID. */
+ * one over vendor HID. No heartbeat lands in the debug window: it would end
+ * debug mode (case 12). */
 static int case_stream_gating_is_unchanged(void)
 {
 	enum { HB_ONLY, SCAN_ONLY, BOTH, STATES };
 	int mark;
+	uint32_t period;
 
 	for (int state = 0; state < STATES; state++) {
 		world_reset(1000u);
@@ -568,12 +602,14 @@ static int case_stream_gating_is_unchanged(void)
 		}
 		run(50u);
 
+		period = heartbeats_pause();
 		debug_flag = 1u;
 		run(2u);
 		mark = cdc_log_count;
 		run(200u);
 		CHECK(cdc_log_count == mark);
 		debug_flag = 0u;
+		heartbeats_resume(period);
 
 		benchmark_quiet = 1u;
 		run(2u);
@@ -881,6 +917,49 @@ static int case_binary_stream_follows_the_com_port_heartbeat(void)
 	return 0;
 }
 
+/* Debug mode silences the COM port. A game session that starts while the Hub
+ * has the board in debug mode ends it: a heartbeat (the IO DLL), or the game's
+ * {RSET} / {HALT} / {STAT}. The game then gets its stream without anyone
+ * sending EXIT_DEBUG_MODE. 0c5a921 and earlier kept debug mode, and the game's
+ * port stayed silent until the Hub let go. */
+static int case_game_session_ends_debug_mode(void)
+{
+	static const char *const starts[3] = {"{RSET}", "{HALT}", "{STAT}"};
+	int mark;
+
+	/* A heartbeat, over vendor HID, while the game already owns the port. */
+	world_reset(1000u);
+	CHECK(game_takes_the_port() == 0);
+	debug_flag = 1u;
+	debug_stream_mode = SERIAL_DEBUG_STREAM_MODE_RAW_34;
+	run(2u);
+	mark = cdc_log_count;
+	run(100u);
+	CHECK(cdc_log_count == mark);
+	heartbeats_start();
+	run(2u);
+	CHECK(debug_flag == 0u);
+	CHECK(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_FOCUS);
+	mark = cdc_log_count;
+	run(200u);
+	CHECK(only_kind(mark, F_ASCII) == 0);
+	CHECK(full_rate(mark, 200u) == 0);
+
+	/* Each of the game's own start commands, no heartbeat at all. */
+	for (int i = 0; i < 3; i++) {
+		world_reset(1000u);
+		debug_flag = 1u;
+		com_port_writes(starts[i]);
+		CHECK(debug_flag == 0u);
+	}
+	/* A ratio/sensitivity command alone is not one of them. */
+	world_reset(1000u);
+	debug_flag = 1u;
+	com_port_writes("{LAr2}");
+	CHECK(debug_flag == 1u);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -898,6 +977,7 @@ int main(int argc, char **argv)
 	case 9: return case_com_port_heartbeat_reclaims_the_port_after_a_game();
 	case 10: return case_vendor_heartbeat_never_streams_binary_to_the_game();
 	case 11: return case_binary_stream_follows_the_com_port_heartbeat();
+	case 12: return case_game_session_ends_debug_mode();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

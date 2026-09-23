@@ -1,4 +1,4 @@
-"""Command transports: where replies go, when resets happen.
+"""Command transports: where replies go, when resets happen, when debug mode is allowed.
 
 No target hardware or flashing. tests/native/command_transport_test.c runs the
 complete serial_protocol.c, usb_reporter.c, serial_reports.c and
@@ -16,10 +16,18 @@ Defects (0c5a921 and earlier):
 - RESET, SET_CONTROLLER_ROLE, JUMP_TO_DFU and JUMP_TO_BOOTLOADER reset a blind
   100/200 ms after queueing the ack. They now reset once the ack has left
   (IN completion) plus a read grace, bounded by the old delay.
+- TO_DEBUG_MODE was accepted during a game session: RAW_34 stopped the MI_01
+  report the IO DLL plays on, and every debug mode silenced the COM port's live
+  stream. It is now refused (ok=0, nothing changes) while an IO DLL heartbeats
+  or a game reads the COM port with touch scan on, and a heartbeat or the
+  game's {RSET} {HALT} {STAT} ends a debug mode that is already on.
+- EXIT_DEBUG_MODE always restored, also after a game session had ended debug
+  mode: the Hub's late exit forced the button LEDs back to the local mode in
+  the middle of the game. It now restores only while debug mode is on.
 
 FW_TEST_REV=<git rev> runs the same fixture against a committed revision.
 Measured on 0c5a921: exactly the cases marked PRE-FIX FAIL fail, plus the
-source check for the blind delay (6 of 11); the others pin behaviour the fixes
+source check for the blind delay (11 of 19); the others pin behaviour the fixes
 had to keep and pass there as well.
 """
 import re
@@ -87,6 +95,36 @@ class CommandTransportTests(unittest.TestCase):
     # PRE-FIX FAIL
     def test_bootloader_jump_over_cdc_waits_for_its_ack_not_the_stream(self):
         self.run_case(12)
+
+    # Debug mode and game sessions.
+    # PRE-FIX FAIL
+    def test_debug_mode_refused_during_an_io_dll_session(self):
+        self.run_case(20)
+
+    # PRE-FIX FAIL
+    def test_debug_mode_refused_while_a_game_reads_the_com_port(self):
+        self.run_case(21)
+
+    def test_debug_mode_accepted_once_the_game_has_gone(self):
+        self.run_case(22)
+
+    def test_debug_mode_over_the_com_port_is_its_owner_asking(self):
+        self.run_case(23)
+
+    # PRE-FIX FAIL
+    def test_heartbeat_ends_debug_mode(self):
+        self.run_case(24)
+
+    # PRE-FIX FAIL
+    def test_game_start_commands_end_debug_mode(self):
+        self.run_case(25)
+
+    def test_exit_debug_mode_and_plain_heartbeats_are_unchanged(self):
+        self.run_case(26)
+
+    # PRE-FIX FAIL
+    def test_late_exit_debug_mode_changes_nothing(self):
+        self.run_case(27)
 
     def test_fixture_rejects_an_unknown_case(self):
         self.run_case(3)  # builds (or reuses) the fixture

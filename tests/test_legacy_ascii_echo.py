@@ -54,13 +54,19 @@ def legacy_ascii_module():
                                             text, flags=re.MULTILINE)) + "\n"
             routing += definition(text, "uint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf") + "\n"
             break
+    commands = source(COMMANDS)
+    # {STAT} {HALT} {RSET} end debug mode on revisions that have the helpers.
+    debug_exit = [definition(commands, signature) for signature in (
+        "static void serial_debug_mode_leave(",
+        "static void serial_debug_mode_end_for_game(") if signature in commands]
     module = "\n".join((
         no_includes(source("Core/Inc/serial_protocol.h")),
         no_includes(source("Core/Inc/input_snapshot.h")),
         protocol,
         "uint8_t serial_cdc_tx_enqueue_high(const uint8_t *buf, uint16_t len);",
         routing,
-        definition(source(COMMANDS), "void serial_commands_process_legacy_ascii("),
+        *debug_exit,
+        definition(commands, "void serial_commands_process_legacy_ascii("),
     ))
     return module, tuple(defines)
 
