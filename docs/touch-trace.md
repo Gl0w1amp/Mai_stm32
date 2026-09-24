@@ -342,10 +342,12 @@ window after part 0 (slot 0) and part 1 (slot 1):
 A PSoC at about 317 frames per second then needs about 360 reports a second:
 one per frame, plus a FRAME_A + FRAME_B and a six-part checkpoint every
 checkpoint period and a CFG set every 256 frames. Bench, SIM image at 333 fps
-with 12-bit values, 60 s: 377 trace reports a second, all 19,983 frames
-recorded (98.4 % as FRAME_P), no loss, replayed exactly with all 312
-checkpoints; mode 1 at 400 reports and MI_01 at 1000 reports a second, STATUS
-0 missed collections. In the host model a PSoC at 500 fps on millisecond
+with 12-bit values (`-SimFrameIntervalMs 3 -SimRawZeroBits 4`), 30 minutes:
+377 trace reports a second, all 599,570 frames recorded (98.4 % as FRAME_P),
+no `trace_seq` gap, no loss, replayed exactly with all 9,368 checkpoints; mode
+1 at 400 reports and MI_01 at 1000 reports a second. STATUS counted 11 missed
+collections and 8 deferred mode-1 parts in the 30 minutes: polls the host
+skipped. In the host model a PSoC at 500 fps on millisecond
 passes still overloads the trace, which records what fits (53 % of the frames)
 and every recorded span stays replayable.
 

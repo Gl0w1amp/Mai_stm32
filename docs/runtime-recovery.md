@@ -741,18 +741,29 @@ before and after every step and keep the raw replies with the notes.
 
 **Touch trace**
 
-Bench run 2026-09-24 without a PSoC, on the SIM image (200 fps) and a 33 fps
-SIM image (`build_firmware.ps1 -SimTouch -SimFrameIntervalMs 30`); what it
-covered is noted in italics. Every item still needs a board with a PSoC.
+Bench runs 2026-09-24 without a PSoC, on SIM images
+(`build_firmware.ps1 -SimTouch`, 200 fps; `-SimFrameIntervalMs 30`, 33 fps;
+`-SimFrameIntervalMs 3 -SimRawZeroBits 4`, the PSoC's ~333 fps and 12-bit
+values); what they covered is noted in italics. Every item still needs a board
+with a PSoC.
 
 - [ ] `touch_hid_monitor.py --trace` for 30 minutes with no game: the summary
-      shows no `trace_seq` or frame gaps, FRAME_B at the PSoC's rate (about 33
-      per second, about 5 in slow scan), a STATUS each second with
-      `mode1_deferred` 0, and one SYNC frame at the start. Note the rate and the
-      RECORDS_LOST count (host phase bands, see
-      [Touch Trace](touch-trace.md#recording-rules)). *33 fps SIM: no gaps, 33
-      FRAME_B/s, `mode1_deferred` 0, 26 losses (34 of 59,955 frames), the tool
-      replayed every recorded frame and all 922 checkpoints exactly.*
+      shows no `trace_seq` or frame gaps, frame records at the PSoC's rate
+      (about 317 per second, most of them ABS12 FRAME_P; note the share of
+      DELTA12 and two-report frames, which depends on the resolution
+      SmartSense picked), a STATUS each second with `mode1_deferred` near 0,
+      and one SYNC frame at the start. *333 fps SIM, 12-bit values: no gaps,
+      all 599,570 frames recorded, 98.4 % as FRAME_P, the tool replayed every
+      frame and all 9,368 checkpoints exactly; `mode1_deferred` 8 and 11
+      missed collections in 30 minutes.*
+- [ ] Pass timing (no lease, no game): mode-1 part 1 comes one frame after
+      part 0 and MI_01 at 1000 reports a second, with no 100 ms stretch at half
+      rate; STATUS (with a lease) shows bit 0 of byte 61 set and position 0.
+      Repeat on another PC or behind a hub. *Bench PC, 60 s each: v1.7.0-beta.2
+      sent part 1 at 2 ms in 6.1 % of the frames and MI_01 at 984.9 per second,
+      40 of 601 100 ms windows below 900; this image 0.01 % and 1000.4 per
+      second, 1 window (the capture's start). The same after a 1P/2P round
+      trip and a `RESET`.*
 - [ ] `0x29` and `0x2C` read with no IO DLL, with and without a lease running:
       the same counters move at the same rate. *SIM: `not_ready_retry` about 7 %
       of frames either way, every other counter 0.*
