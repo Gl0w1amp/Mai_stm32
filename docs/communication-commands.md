@@ -190,6 +190,7 @@ had left or not.
 | `0x28` | `GET_LIVE_STATE` | None | `FF 28 0A [Btn0_L] [Btn0_H] [Btn1] [Touch0..6] [CS]` | Read the buttons and the touch bits once, in the layout of the [Auto Scan Report](#auto-scan-report-0x01); the button bits are in [Button Bytes](#button-bytes). A request with a payload is ignored. Not to be confused with the Touch Scan Frame, whose start byte is also `0x28`. |
 | `0x29` | `GET_TOUCH_HID_STATS` | Empty or `01` | `FF 29 30 [...] [CS]` | Read dedicated Touch HID frame/part/drop counters. Payload `01` resets counters before reading. See [Touch HID Protocol](touch-hid-protocol.md). |
 | `0x2C` | `GET_RECOVERY_STATS` | None | `FF 2C 31 [49 bytes] [CS]` | Read-only. Reset-guard fault record plus the capsense, WS2812 and USB in-flight-watchdog recovery counters. There is no reset form: a request with any payload is ignored without a reply. See [GET_RECOVERY_STATS (0x2C)](#get_recovery_stats-0x2c). |
+| `0x2D` | `TOUCH_TRACE` | 2 bytes (`op`, `period`) | None | Touch trace lease, **Vendor HID only**, never replies. `op=1` starts or refreshes the lease, `op=2` does the same and asks for a sync point (a host that starts reading), `op=0` stops it. `period` asks for a checkpoint every `period` recorded frames (`0` = only at sync points). While leased, MI_05 carries mode-2 trace reports next to the unchanged touch stream. See [TOUCH_TRACE (0x2D)](#touch_trace-0x2d). |
 
 #### GET_RECOVERY_STATS (0x2C)
 
@@ -257,6 +258,19 @@ commands: `ambiguous_frame_count` by `0x18` with payload `01`, `cdc_abort_count`
 by `0x19 01`, `touch_abort_count` by `0x29 01`. The reset-guard fields and the
 other counters hold until the next reset. Mechanisms and expected values:
 [Runtime recovery](runtime-recovery.md).
+
+#### TOUCH_TRACE (0x2D)
+
+`FF 2D 02 01 40 6F` (refresh, period 64), `FF 2D 02 02 40 70` (refresh and
+resync), `FF 2D 02 00 00 2E` (stop). The lease lasts 3 s after the last `op=1`
+or `op=2`, so a holder sends `op=1` every second; an expired lease starts again
+with the next one. All holders share the lease, and the smallest non-zero
+period among those refreshing within 3 s applies. The command is ignored on the
+COM port, with a payload shorter than 2 bytes and for any other `op`. It sends
+no reply (support shows as a STATUS report on MI_05 at once) and changes nothing
+else: no heartbeat, debug mode, touch scan flag, LED mode or queue. Firmware
+before the trace ignores `0x2D` like any unknown command. Reports, rules and
+timing: [Touch Trace](touch-trace.md).
 
 ---
 
@@ -403,7 +417,8 @@ without a heartbeat.
 
 The Vendor HID Command interface is the preferred transport for commands and
 responses. It answers only the commands that came in on it; a command written
-to the COM port is answered on the COM port.
+to the COM port is answered on the COM port. `TOUCH_TRACE` (`0x2D`) is accepted
+on this interface only and never answered.
 
 - Usage page: `0xFFCA`
 - Usage: `0x0002`

@@ -31,7 +31,7 @@ Mouse, audio, MSC, DFU, and printer classes are disabled in this firmware.
 | `0x84` | IN | CDC ACM Data | Bulk | 64 bytes | Live touch stream, legacy ASCII echoes, and responses to commands received on `0x02` |
 | `0x02` | OUT | CDC ACM Data | Bulk | 16 bytes | Compatibility command ingress, legacy ASCII commands and app-jump requests |
 | `0x85` | IN | CDC ACM Notification | Interrupt | 8 bytes | CDC serial-state/control notifications |
-| `0x86` | IN | Touch HID | Interrupt | 64-byte report | Real-time touch strength stream, usage page `0xFF00`, usage `0x0031` |
+| `0x86` | IN | Touch HID | Interrupt | 64-byte report | Real-time touch strength stream (mode 1) and, while a host holds a trace lease, the [touch trace](touch-trace.md) (mode 2); usage page `0xFF00`, usage `0x0031` |
 
 ## Transport Rules
 
@@ -62,6 +62,20 @@ Scan frames after `{STAT}`, or `AUTO_SCAN` frames for a host that sends
 `HEART_BEAT` on the COM port. A heartbeat over Vendor HID never selects
 `AUTO_SCAN`: the Rust IO DLL sends it there and never opens the COM port, while
 a game may hold that port open.
+
+The Touch HID endpoint (`0x86`) carries a mode-1 frame every 5 ms: part 0 when
+the window opens, part 1 in the next pass, 400 reports per second. While a host
+holds a touch trace lease (`0x2D`), trace reports (mode 2) take the idle slots
+of that window: 2 ms after the frame start whenever one is waiting, 3 ms after
+it when three or more are, submitted after every other IN transfer of the pass.
+At the PSoC's 33 frames per second that is about 71 more reports per second
+(about 12 in slow scan); above about 185 frames per second the two slots no
+longer hold every frame. A host that polls the endpoint every millisecond sees
+the mode-1 reports at the same moments as without the lease. One that skips a
+poll after a 3 ms report can delay the next part 0 by a pass; the trace's
+STATUS report counts that (`mode1_deferred_total`). Without a lease the
+endpoint sends mode 1 only, as before. Readers must dispatch on the report's
+mode byte (see [Touch HID Protocol](touch-hid-protocol.md)).
 
 `RESET` (`0x10`), `SET_CONTROLLER_ROLE` (`0x1B`), `JUMP_TO_DFU` (`0x21`) and
 `JUMP_TO_BOOTLOADER` (`0x25`) reset once their ack has left on its transport (IN

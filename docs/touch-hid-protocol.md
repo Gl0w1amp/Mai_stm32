@@ -24,6 +24,14 @@ split into two HID reports:
 The host should group reports by `(stream_seq, part_count)` and treat one full
 touch sample as complete after receiving both parts.
 
+**Hosts MUST dispatch on byte 2 (`mode`) and ignore modes they do not know.**
+Mode `1` is the touch-strength stream below. Mode `2` is the
+[touch trace](touch-trace.md): reports with the same report ID, sent in the
+idle slots of the 5 ms window while a host holds a trace lease (command
+`0x2D`). A trace report has `0x00` in bytes 5 and 7, so a reader that checks
+`part_count == 2` or `value_count != 0` rejects it too; one that checks nothing
+would read trace bytes as touch values. Without a lease no mode-2 report is sent.
+
 ## Report Layout
 
 All multi-byte values are little-endian.
@@ -32,7 +40,7 @@ All multi-byte values are little-endian.
 |:--|:--|:--|:--|
 | 0 | 1 | `report_id` | Always `0x31` |
 | 1 | 1 | `protocol_version` | Current value `1` |
-| 2 | 1 | `mode` | `1` = delta16 logical-order stream |
+| 2 | 1 | `mode` | `1` = delta16 logical-order stream (`2` = touch trace, see above) |
 | 3 | 1 | `stream_seq` | Increments after both parts are sent |
 | 4 | 1 | `part_index` | `0` or `1` |
 | 5 | 1 | `part_count` | Always `2` |
@@ -85,6 +93,12 @@ Response payload length is 48 bytes:
 | 46 | `uint8` | `in_ready` |
 | 47 | `uint8` | reserved |
 
+These counters describe the mode-1 stream only. A trace report the in-flight
+watchdog or a bus reset takes counts in the trace's STATUS report, not in
+`dropped_frames` or `touch_abort_count`; a mode-1 part that waits for a trace
+report still counts in `not_ready_retry_count`, and a mode-1 frame that goes
+stale behind one in `stale_drop_count` (both also in STATUS).
+
 ## Host Test
 
 On Windows:
@@ -101,5 +115,11 @@ Expected healthy firmware result:
 - `nonzero_packets` greater than `0`
 - `dropped_frames` stable
 
+The monitor reads mode-1 reports only; `trace_reports_skipped` counts the mode-2
+reports it saw while another host held a trace lease.
+
 Use the Vendor HID Command interface to query or reset `GET_TOUCH_HID_STATS`
 (`0x29`) when validating endpoint-level retry and drop counters.
+
+`--trace FILE` records a touch trace instead, see
+[Touch Trace](touch-trace.md#bench-capture-touch_hid_monitorpy---trace).

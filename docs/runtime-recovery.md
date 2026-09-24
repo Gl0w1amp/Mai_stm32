@@ -600,6 +600,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_usb_crs.py` | 5 | Real `MX_USB_PCD_Init()` / `HAL_PCD_MspInit()` against a recording RCC HAL: HSI48 locked to the USB SOF with the HAL defaults, CRS clock first; static wiring: every boot runs it, it sits in USER CODE, the driver is built, nothing else touches the CRS |
 | `test_build_config.py` | 2 | CI Makefile and `.cproject` agree on float `printf` support; no float conversion is printed without it |
 | `test_verify_firmware.py` | 6 | `scripts/verify_firmware.py` |
+| `test_touch_trace.py` | 37 | The [touch trace](touch-trace.md). Complete `usb_reporter.c`, `capsense_core.c`, `input_snapshot.c`, `touch_trace.c` and the `0x2D` handler, driven one 1 ms pass at a time against a fake USB host. Without a lease, every endpoint's (pass, payload) sequence of a 10 s session (debug, RAW_34, benchmark, both CDC streams, a bus reset, a silent link, a link reset, a half-written sheet) equals the same fixture built from `662da98`; with a lease every non-trace report is unchanged, trace reports go only at 2 or 3 ms into the window and last in their pass, and a skipped poll after a 3 ms report delays but never changes mode 1. Frames, CFG, checkpoints, PUBLISH and STATUS against the algorithm's ground truth; the trace replayed through the real `capsense_check()` from every checkpoint (also after a sheet write that moves an active hold onto a standard channel, at 100 fps with a loss and at 300 fps); lease rules; watchdog and bus-reset accounting; `trace_seq` across refused submits; ports of the Affine_IO v1.1.2 and Hub parsers reject every trace kind. Capture fixture: ISR stamp, take-lock latch, simulator stamp. The monitor's lease frames, capture file and summary; source checks; the flash/RAM gate against `662da98` (skipped without `arm-none-eabi-gcc`) |
 
 `FW_TEST_REV=<git rev>` makes the harness read firmware source from that revision
 instead of the working tree; the fixtures and tests stay current. Use it as the
@@ -623,6 +624,7 @@ proves nothing. Measured on this tree:
 | `f939b4f~1` | `test_cdc_live_stream.py` | 9 of 15 fail: the four above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_command_transport.py` | 12 of 20 fail: the 11 marked PRE-FIX FAIL (reply routing 3, focus frames 1, ack wait 2, debug guard 5) and the source check for the blind delays. With only the one-packet focus frame reverted, the focus case fails alone (an ack between floats and tail; without the early acks, a dropped tail after 7 frames); with only the guarded `EXIT_DEBUG_MODE` reverted, the late-exit case fails alone |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_deadline_wrap.py` | Only the COM-port hold test fails (7 subtests) |
+| `v1.7.0-beta.2` (`662da98`) | `test_touch_trace.py` | 32 of 37 fail (27) or error (5); the PowerShell version-script test skips. Pass: the no-lease identity (it then compares the base with itself), the size gate (no delta) and the two monitor tests that load the working-tree script |
 
 In `test_usb_inflight_watchdog.py` only the tick-0 case fails behaviorally on the
 old source. The old race sat between two loads in one expression and offers no
@@ -733,6 +735,23 @@ before and after every step and keep the raw replies with the notes.
 - [ ] Open and close the CDC COM port (game or terminal) under USBPcap: every
       `CLEAR_FEATURE(ENDPOINT_HALT)` on `0x02` or `0x84` completes, with no STALL
       on EP0. Note whether usbser sends them at all.
+
+**Touch trace**
+
+- [ ] `touch_hid_monitor.py --trace` for 30 minutes with no game: the summary
+      shows no `trace_seq` or frame gaps, FRAME_B at the PSoC's rate (about 33
+      per second, about 5 in slow scan), a STATUS each second with
+      `mode1_deferred` 0, and one SYNC frame at the start. Note the rate.
+- [ ] `0x29` and `0x2C` read with no IO DLL, with and without a lease running:
+      the same counters move at the same rate.
+- [ ] Setup A (Affine_IO v1.1.2 reading MI_05) with the monitor holding a lease:
+      Affine's touch rate is unchanged, touch works in the game, STATUS keeps
+      `mode1_deferred` at 0. Repeat with Affine_IO v1.2.0 (MI_01), with the game
+      on the COM port, and with the Hub's touch view open.
+- [ ] Kill the monitor (Task Manager, no `op=0`): the mode-2 reports stop within
+      3 s.
+- [ ] Unplug and replug the board during a capture: the capture continues after
+      the replug with a new `boot_id` in STATUS and a new SYNC frame.
 
 **Command transports**
 
