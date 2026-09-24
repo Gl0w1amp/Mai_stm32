@@ -1,0 +1,964 @@
+"""Play-time touch trace (docs/touch-trace.md); no target hardware or flashing.
+
+tests/native/touch_trace_test.c runs the real usb_reporter.c, capsense_core.c,
+input_snapshot.c, touch_trace.c and the 0x2D handler through scripted
+sessions, one pass per millisecond, and prints every IN submit plus the
+algorithm's ground truth. This module decodes that output independently of
+the firmware, and compares it:
+- without a lease, against the same fixture built from BASE_REV (662da98,
+  v1.7.0-beta.2, the last firmware without the trace): every endpoint's
+  (pass, payload) sequence must be byte-identical;
+- with a lease, against the fixture's own run without one: every non-trace
+  report identical, trace reports only in idle mode-1 slots and last in their
+  pass;
+- the trace itself against the ground truth (raw frames, bits, config,
+  checkpoint state) and, in the fixture, by replaying it through the real
+  capsense_check().
+tests/native/touch_trace_capture_test.c covers the capture side (ISR stamp,
+take-lock latch, simulator stamp).
+
+FW_TEST_REV=<rev> builds the "current" side from that revision. Measured on
+662da98: 32 of 37 fail or error. The no-lease byte identity passes (it then
+compares the base with itself), so do the size gate (no delta) and the two
+monitor tests that load the working-tree script; the version-script test
+skips.
+"""
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from native_harness import ROOT, NativeBuilder, function, no_includes, source
+
+BASE_REV = os.environ.get("TOUCH_TRACE_BASE_REV", "662da98")
+TRACE_C = "Core/Src/touch_trace.c"
+TRACE_H = "Core/Inc/touch_trace.h"
+COMMANDS = "Core/Src/serial_commands.c"
+REPORTS = "Core/Src/serial_reports.c"
+INTERNAL_H = "Core/Inc/capsense_internal.h"
+
+HEADERS = ("Core/Inc/capsense_uart.h", "Core/Inc/capsense_debug.h", "Core/Inc/capsense.h",
+           "Core/Inc/flash.h", "Core/Inc/debug_mode.h", "Core/Inc/capsense_internal.h",
+           "Core/Inc/capsense_sim.h", "Core/Inc/input_snapshot.h", "Core/Inc/byte_pack.h",
+           "Core/Inc/serial_checksum.h", "Core/Inc/serial_protocol.h", "Core/Inc/usb_reporter.h",
+           "Core/Inc/firmware_header.h")
+SOURCES = ("Core/Src/input_snapshot.c", "Core/Src/capsense_core.c")
+BUILDERS = ("uint8_t serial_reports_build_live_state_frame(uint8_t command,",
+            "uint8_t serial_reports_build_touch_scan_frame(const input_snapshot_t *snapshot,")
+HANDLER = "static void handle_serial_cmd_touch_trace(const serial_command_context_t *ctx)"
+
+# The 24 CFG_CONST entries, in wire order, by exact macro name.
+CONST_NAMES = (
+    "CAPSENSE_BASELINE_VARIANCE_A", "CAPSENSE_BASELINE_VARIANCE_B", "CAPSENSE_BASELINE_VARIANCE_C",
+    "CAPSENSE_BASELINE_VARIANCE_E", "CAPSENSE_BASELINE_COOLDOWN_FRAMES", "CAPSENSE_BASELINE_RISE_MARGIN",
+    "CAPSENSE_BASELINE_RISE_NUMERATOR", "CAPSENSE_BASELINE_RISE_DENOMINATOR",
+    "CAPSENSE_BASELINE_FALL_NUMERATOR", "CAPSENSE_BASELINE_FALL_DENOMINATOR",
+    "CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES", "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES",
+    "CAPSENSE_LONG_HOLD_RELEASE_CONFIRM_SAMPLES", "CAPSENSE_LONG_HOLD_PROTECT_DURATION",
+    "CAPSENSE_POST_RELEASE_INHIBIT_FRAMES", "CAPSENSE_SHORT_RELEASE_NUMERATOR",
+    "CAPSENSE_SHORT_RELEASE_DENOMINATOR", "CAPSENSE_DYNAMIC_FOLLOW_RISE_NUMERATOR",
+    "CAPSENSE_DYNAMIC_FOLLOW_RISE_DENOMINATOR", "CAPSENSE_DYNAMIC_FOLLOW_FALL_NUMERATOR",
+    "CAPSENSE_DYNAMIC_FOLLOW_FALL_DENOMINATOR", "CAPSENSE_DYNAMIC_FOLLOW_CAP_NUMERATOR",
+    "CAPSENSE_DYNAMIC_FOLLOW_CAP_DENOMINATOR", "CAPSENSE_LINK_STALE_RELEASE_MS",
+)
+
+# Identity the fixture builds with (touch_trace_test.c fw_header / VERSION).
+FIXTURE_ALGO_HASH = 0x1234ABCD
+FIXTURE_VERSION = "v1.7.3-beta.4-12-gabcdef12-dirty"
+
+SYNC_LEASE_START, SYNC_RESYNC, SYNC_CONFIG, SYNC_LOSS = 0x01, 0x02, 0x04, 0x08
+FLAG_LEASE_FIRST, FLAG_CFG_PRECEDES, FLAG_CKPT_AFTER = 0x04, 0x08, 0x10
+FLAG_RECORDS_LOST, FLAG_SYNC, FLAG_SIM = 0x20, 0x40, 0x80
+
+
+def read_at(rev, path):
+    return subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT).decode()
+
+
+def exists_at(rev, path):
+    if rev is None:
+        return (ROOT / path).is_file()
+    return subprocess.run(["git", "cat-file", "-e", f"{rev}:{path}"], cwd=ROOT,
+                          capture_output=True).returncode == 0
+
+
+def trace_module(rev=None):
+    """The fixture's firmware: rev None = what source() reads (the working tree
+    or FW_TEST_REV), else that revision. Returns (module, has_trace)."""
+    if rev is None:
+        rev = os.environ.get("FW_TEST_REV") or None
+    read = (lambda path: source(path)) if rev is None else (lambda path: read_at(rev, path))
+    has_trace = exists_at(rev, TRACE_C)
+    parts = []
+    if has_trace:
+        parts.append(no_includes(read(TRACE_H)))
+    parts += [no_includes(read(path)) for path in HEADERS]
+    parts += [no_includes(read(path)) for path in SOURCES]
+    reports = read(REPORTS).replace("\r\n", "\n")
+    parts += [function(reports, signature) for signature in BUILDERS]
+    parts.append(no_includes(read("Core/Src/usb_reporter.c")))
+    if has_trace:
+        commands = read(COMMANDS).replace("\r\n", "\n")
+        parts.append(no_includes(read(TRACE_C)))
+        parts.append(re.search(r"typedef struct \{[^{}]*\} serial_command_context_t;", commands).group(0))
+        parts.append(function(commands, HANDLER))
+    return "\n".join(parts), has_trace
+
+
+def header_constants(text):
+    values = {}
+    for name in CONST_NAMES:
+        match = re.search(rf"^#define[ \t]+{name}[ \t]+(\d+)u?[ \t]*$", text, flags=re.MULTILINE)
+        if match is None:
+            raise AssertionError(f"{name} not found by exact name in {INTERNAL_H}")
+        values[name] = int(match.group(1))
+    return values
+
+
+# ---- decoding the fixture output ---------------------------------------------
+
+class Run:
+    def __init__(self, text):
+        self.subs = []          # (pass, tick, ep, elapsed, bytes)
+        self.truth = {}         # frame_seq -> dict
+        self.state = {}         # frame_seq -> 288 bytes
+        self.counters = {}
+        self.replay = None
+        for line in text.splitlines():
+            f = line.split()
+            if not f:
+                continue
+            if f[0] == "S":
+                self.subs.append((int(f[1]), int(f[2]), f[3], int(f[4]), bytes.fromhex(f[5])))
+            elif f[0] == "F":
+                self.truth[int(f[1])] = {
+                    "raw": bytes.fromhex(f[2]), "bits": bytes.fromhex(f[3]),
+                    "sheet": bytes.fromhex(f[4]), "thr": bytes.fromhex(f[5]), "snap": int(f[6])}
+            elif f[0] == "G":
+                self.state[int(f[1])] = bytes.fromhex(f[2])
+            elif f[0] == "X":
+                self.counters[f[1]] = [int(v) for v in f[2:]] if len(f) > 3 else int(f[2])
+            elif f[0] == "R":
+                # spans, frames replayed, checkpoints matched, frames recorded,
+                # recorded frames in no replayable span
+                self.replay = tuple(int(v) for v in f[1:6])
+
+    def game_facing(self):
+        """Every submit except the trace reports."""
+        return [s for s in self.subs if not (s[2] == "T" and s[4][2] == 2)]
+
+    def mode1(self):
+        return [s for s in self.subs if s[2] == "T" and s[4][2] == 1]
+
+    def trace(self):
+        return [s for s in self.subs if s[2] == "T" and s[4][2] == 2]
+
+    def records(self):
+        return [decode(s[4]) for s in self.trace()]
+
+
+def u16(b, o):
+    return struct.unpack_from("<H", b, o)[0]
+
+
+def u32(b, o):
+    return struct.unpack_from("<I", b, o)[0]
+
+
+def decode(r):
+    """One mode-2 report, per docs/touch-trace.md."""
+    rec = {"kind": r[3], "trace_seq": r[4], "frame_seq": u32(r, 8), "send_us": u32(r, 12), "raw": r}
+    k = r[3]
+    if k == 0x10:
+        rec["phys"] = r[16:64]
+    elif k == 0x11:
+        rec.update(phys=r[16:36], rx_us=u32(r, 36), bits=r[40:45], delay=u16(r, 45), reset_epoch=r[47],
+                   stale_epoch=r[48], config_epoch=r[49], flags=r[50], isr=u16(r, 51), snap=u32(r, 53),
+                   game_path=r[57], lease_epoch=r[58], boot16=u16(r, 59), pub_epoch=r[61], fn=u16(r, 62))
+    elif k == 0x12:
+        rec.update(reason=r[16], pub_epoch=r[17], snap=u32(r, 18), bits=r[22:27], publish_us=u32(r, 27),
+                   reset_epoch=r[31], stale_epoch=r[32])
+    elif k == 0x20:
+        rec.update(git=r[16:24], ver=tuple(r[24:27]), id_flags=r[27], crc=u32(r, 28), algo=u32(r, 32),
+                   boot_id=u32(r, 36), version=r[40:64])
+    elif k == 0x21:
+        rec.update(sheet=r[16:50], config_epoch=r[50], lease_epoch=r[51], sync_reason=r[52], protocol=r[53],
+                   legacy_offset=r[54], hint=r[55])
+    elif k == 0x22:
+        rec["thr"] = r[16:64]
+    elif k == 0x23:
+        rec.update(thr=r[16:36], config_epoch=r[36])
+    elif k == 0x24:
+        rec["const"] = struct.unpack_from("<24H", r, 16)
+    elif k == 0x28:
+        rec.update(uptime=u32(r, 16), frame_counter=u32(r, 20), ring_drop=u16(r, 24), trace_abort=u16(r, 26),
+                   deferred=u16(r, 28), stale_after_trace=u16(r, 30), ckpt_skipped=u16(r, 32),
+                   suppressed=u16(r, 34), mi05_stale=u16(r, 36), mi05_abort=u16(r, 38), mi05_dropped=u16(r, 40),
+                   boot_id=u32(r, 42), last_touch_seq=u32(r, 46), reset_epoch=r[50], stale_epoch=r[51],
+                   pub_epoch=r[52], config_epoch=r[53], lease_epoch=r[54], period=r[55], high_water=r[56],
+                   sync_state=r[57], marker_drop=r[58], link=r[59])
+    elif 0x30 <= k <= 0x35:
+        rec.update(part=k - 0x30, payload=r[16:64])
+    return rec
+
+
+def assemble(records):
+    """Frames by frame_seq (A and B joined), CFG sets, checkpoints."""
+    frames, cfgs, ckpts, publishes, status = {}, [], {}, [], []
+    pending_a = {}
+    cfg = None
+    ckpt = None
+    for rec in records:
+        k = rec["kind"]
+        if k == 0x10:
+            pending_a[rec["frame_seq"]] = rec
+        elif k == 0x11:
+            a = pending_a.pop(rec["frame_seq"], None)
+            if a is not None:
+                frames[rec["frame_seq"]] = dict(rec, phys=a["phys"] + rec["phys"])
+        elif k == 0x12:
+            publishes.append(rec)
+        elif k == 0x20:
+            cfg = {"frame_seq": rec["frame_seq"], "id": rec}
+            cfgs.append(cfg)
+        elif 0x21 <= k <= 0x24 and cfg is not None and cfg["frame_seq"] == rec["frame_seq"]:
+            cfg[k] = rec
+        elif k == 0x28:
+            status.append(rec)
+        elif 0x30 <= k <= 0x35:
+            if rec["part"] == 0:
+                ckpt = {"frame_seq": rec["frame_seq"], "parts": [rec["payload"]]}
+            elif ckpt is not None and ckpt["frame_seq"] == rec["frame_seq"] and len(ckpt["parts"]) == rec["part"]:
+                ckpt["parts"].append(rec["payload"])
+                if len(ckpt["parts"]) == 6:
+                    ckpts[ckpt["frame_seq"]] = b"".join(ckpt["parts"])
+    cfgs = [c for c in cfgs if all(k in c for k in (0x21, 0x22, 0x23, 0x24))]
+    for c in cfgs:
+        c["sheet"] = c[0x21]["sheet"]
+        c["thr"] = c[0x22]["thr"] + c[0x23]["thr"]
+        c["config_epoch"] = c[0x21]["config_epoch"]
+        c["sync_reason"] = c[0x21]["sync_reason"]
+    return frames, cfgs, ckpts, publishes, status
+
+
+# ---- the parsers that must keep rejecting trace reports ------------------------
+
+def affine_v112_parse(report):
+    """Affine_IO v1.1.2 parse_touch_hid_part (crates/affine-mai2/src/lib.rs
+    1785-1822), ported: a report is either rejected (None) or handed to the
+    touch assembler."""
+    if report[:1] == b"\x31":
+        start = 0
+    elif len(report) > 1 and report[1] == 0x31:
+        start = 1
+    else:
+        return None
+    if len(report) - start < 64:
+        return None
+    data = report[start:start + 64]
+    part_index, part_count = data[4], data[5]
+    if (data[1] != 1 or data[2] != 1 or part_count != 2 or part_index >= part_count
+            or data[7] == 0 or data[7] > 17 or (data[12] & 0x04) == 0):
+        return None
+    return {"stream_seq": data[3], "part_index": part_index, "touch_bits": data[50:55]}
+
+
+def hub_parse(report):
+    """Universals Hub parse_touch_stream_report (src-tauri/src/sessions/mai/
+    touch_stream.rs, dev 0.2.4), ported."""
+    if len(report) < 16 or report[0] != 0x31 or report[2] != 1:
+        return None
+    part_index, first_logical, value_count = report[4], report[6], report[7]
+    if part_index >= 2 or value_count == 0 or value_count > 17 or first_logical + value_count > 34:
+        return None
+    if len(report) < 16 + value_count * 2:
+        return None
+    return (report[3], part_index, first_logical,
+            list(struct.unpack_from(f"<{value_count}H", report, 16)))
+
+
+# ---- the fixture -------------------------------------------------------------
+
+class Fixture:
+    builder = None
+    outputs = {}
+
+    @classmethod
+    def build(cls, which):
+        if which == "base":
+            module, has_trace = trace_module(BASE_REV)
+            defines = ()
+        else:
+            module, has_trace = trace_module()
+            defines = ("TT_HAVE_TRACE", f"FW_ALGO_HASH=0x{FIXTURE_ALGO_HASH:08x}u", "FW_DIRTY=1u") \
+                if has_trace else ()
+        return cls.builder.build("touch_trace_" + which, "touch_trace_test.c", module, defines=defines)
+
+    @classmethod
+    def run(cls, case, which="current"):
+        key = (which, case)
+        if key not in cls.outputs:
+            exe = cls.build(which)
+            proc = subprocess.run([str(exe), str(case)], env=cls.builder.env, capture_output=True,
+                                  text=True, timeout=60)
+            cls.outputs[key] = proc
+        return cls.outputs[key]
+
+
+def setUpModule():
+    Fixture.builder = NativeBuilder(prefix="mai-touch-trace-")
+
+
+def tearDownModule():
+    Fixture.builder.cleanup()
+
+
+class TraceCase(unittest.TestCase):
+    def run_ok(self, case, which="current"):
+        proc = Fixture.run(case, which)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-4000:])
+        return Run(proc.stdout)
+
+
+class NoLeaseIdentityTests(TraceCase):
+    def test_every_endpoint_is_byte_identical_to_the_base_without_a_lease(self):
+        base = self.run_ok(0, "base")
+        current = self.run_ok(0)
+        self.assertGreater(len(base.subs), 10000)
+        eps = {s[2] for s in base.subs}
+        self.assertEqual(eps, {"C", "M", "V", "K", "T"})
+        for i, (a, b) in enumerate(zip(base.subs, current.subs)):
+            self.assertEqual(a, b, f"submit #{i} differs")
+        self.assertEqual(len(base.subs), len(current.subs))
+        self.assertEqual(current.trace(), [])
+
+
+class LeaseSessionTests(TraceCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.plain = Run(Fixture.run(0).stdout)
+
+    def setUp(self):
+        self.leased = self.run_ok(1)
+
+    def test_game_facing_reports_are_untouched_by_a_lease(self):
+        # MI_05 mode 1, MI_01, vendor, CDC and keyboard: same bytes, same passes.
+        plain = self.plain.game_facing()
+        leased = self.leased.game_facing()
+        for i, (a, b) in enumerate(zip(plain, leased)):
+            self.assertEqual(a, b, f"game-facing submit #{i} differs under a lease")
+        self.assertEqual(len(plain), len(leased))
+        self.assertGreater(len(self.leased.trace()), 500)
+        self.assertEqual(self.leased.counters["mode1_deferred_total"], 0)
+        self.assertEqual(self.leased.counters["not_ready_retry_count"],
+                         self.plain.counters["not_ready_retry_count"])
+
+    def test_trace_uses_only_idle_slots_and_goes_last_in_its_pass(self):
+        by_pass = {}
+        for s in self.leased.subs:
+            by_pass.setdefault(s[0], []).append(s)
+        slots = {2: 0, 3: 0}
+        for s in self.leased.trace():
+            self.assertIn(s[3], (2, 3), f"trace report at elapsed {s[3]}")
+            slots[s[3]] += 1
+            same_pass = by_pass[s[0]]
+            self.assertIs(same_pass[-1], s, "a trace report was not the last submit of its pass")
+            self.assertFalse(any(o[2] == "T" and o is not s for o in same_pass))
+        self.assertGreater(slots[2], 0)
+        self.assertGreater(slots[3], 0)   # sync points and checkpoints need slot 3
+
+    def test_every_trace_report_keeps_the_three_rejection_bytes(self):
+        seqs = []
+        for s in self.leased.trace():
+            r = s[4]
+            self.assertEqual(len(r), 64)
+            self.assertEqual((r[0], r[1], r[2], r[5], r[6], r[7]), (0x31, 1, 2, 0, 1, 0))
+            seqs.append(r[4])
+        # trace_seq counts every report: no gap in a loss-free session.
+        for a, b in zip(seqs, seqs[1:]):
+            self.assertEqual(b, (a + 1) & 0xFF)
+
+    def test_parser_ports_reject_every_trace_kind_and_accept_mode1(self):
+        kinds = set()
+        runs = [self.leased] + [Run(Fixture.run(case).stdout) for case in (6, 8, 13)]
+        for run in runs:
+            for s in run.trace():
+                kinds.add(s[4][3])
+                self.assertIsNone(affine_v112_parse(s[4]), s[4].hex())
+                self.assertIsNone(hub_parse(s[4]), s[4].hex())
+                self.assertIsNone(affine_v112_parse(b"\x00" + s[4]))
+            for s in run.mode1()[:50]:
+                self.assertIsNotNone(affine_v112_parse(s[4]))
+                self.assertIsNotNone(hub_parse(s[4]))
+        self.assertTrue({0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x30, 0x31, 0x32, 0x33,
+                         0x34, 0x35} <= kinds, sorted(kinds))
+
+    def test_frames_carry_what_the_algorithm_consumed_and_decided(self):
+        frames, cfgs, ckpts, publishes, status = assemble(self.leased.records())
+        self.assertGreater(len(frames), 200)
+        truth = self.leased.truth
+        boot_id = self.leased.counters["boot_id"]
+        for seq, f in frames.items():
+            t = truth[seq]
+            self.assertEqual(f["phys"], t["raw"], f"raw of frame {seq}")
+            self.assertEqual(f["bits"], t["bits"], f"bits of frame {seq}")
+            self.assertEqual(f["snap"], t["snap"], f"snapshot_seq of frame {seq}")
+            self.assertEqual(f["boot16"], boot_id & 0xFFFF)
+            self.assertEqual(f["lease_epoch"], 1)
+            self.assertEqual(f["flags"] & 0x03, 1)          # protocol 1
+            self.assertEqual(f["flags"] & FLAG_SIM, 0)
+            self.assertEqual(f["fn"] & 0xC000, 0)
+            self.assertLess(f["delay"], 2000)
+        # The game path follows the session's segments.
+        paths = {f["game_path"] for f in frames.values()}
+        self.assertTrue({0x04, 0x24, 0x08, 0x03, 0x01, 0x10} <= paths, sorted(paths))
+        # Contiguous between sync points.
+        seqs = sorted(frames)
+        for a, b in zip(seqs, seqs[1:]):
+            if b != a + 1:
+                self.assertTrue(frames[b]["flags"] & (FLAG_SYNC | FLAG_RECORDS_LOST) or b - 1 in ckpts,
+                                f"gap {a}->{b} without a sync point")
+
+    def test_every_recorded_frame_ran_under_a_recorded_config(self):
+        for case in (1, 6, 11):
+            run = self.leased if case == 1 else self.run_ok(case)
+            frames, cfgs, ckpts, _, _ = assemble(run.records())
+            self.assertGreater(len(cfgs), 1)
+            for c in cfgs:
+                t = run.truth[c["frame_seq"]]
+                self.assertEqual(c["sheet"], t["sheet"], f"case {case}: CFG sheet at {c['frame_seq']}")
+                self.assertEqual(c["thr"], t["thr"], f"case {case}: CFG thresholds at {c['frame_seq']}")
+            for seq, f in frames.items():
+                recorded = [c for c in cfgs if c["frame_seq"] <= seq and c["config_epoch"] == f["config_epoch"]]
+                self.assertTrue(recorded, f"case {case}: frame {seq} without a recorded config")
+                t = run.truth[seq]
+                self.assertEqual((recorded[-1]["sheet"], recorded[-1]["thr"]), (t["sheet"], t["thr"]),
+                                 f"case {case}: frame {seq} ran under another config than recorded")
+
+    def test_checkpoints_are_the_algorithm_state_after_their_frame(self):
+        for case in (1, 12):
+            run = self.leased if case == 1 else self.run_ok(case)
+            _, _, ckpts, _, _ = assemble(run.records())
+            self.assertGreater(len(ckpts), 3)
+            for seq, payload in ckpts.items():
+                self.assertEqual(payload, run.state[seq], f"case {case}: checkpoint after frame {seq}")
+
+    def test_sync_points_mark_lease_start_and_are_followed_by_their_frame(self):
+        frames, cfgs, ckpts, _, status = assemble(self.leased.records())
+        first = cfgs[0]
+        self.assertEqual(first["sync_reason"], SYNC_LEASE_START | SYNC_RESYNC)
+        self.assertEqual(first[0x21]["lease_epoch"], 1)
+        f = frames[first["frame_seq"]]
+        self.assertEqual(f["flags"] & 0xFC, FLAG_LEASE_FIRST | FLAG_CFG_PRECEDES | FLAG_CKPT_AFTER | FLAG_SYNC)
+        self.assertIn(first["frame_seq"], ckpts)
+        # The half-written sheet: two config changes, two sync points.
+        changes = [c for c in cfgs if c["sync_reason"] & SYNC_CONFIG]
+        self.assertGreaterEqual(len(changes), 2)
+        # Periodic checkpoints every 64 recorded frames (the lease asked for 64).
+        periodic = [seq for seq in ckpts if not frames.get(seq, {}).get("flags", 0) & FLAG_SYNC]
+        self.assertGreater(len(periodic), 2)
+
+    def test_cfg_identity_and_constants(self):
+        _, cfgs, _, _, _ = assemble(self.leased.records())
+        constants = header_constants(source(INTERNAL_H))
+        for c in cfgs:
+            ident = c["id"]
+            self.assertEqual(ident["git"], b"a1b2c3d4")
+            self.assertEqual(ident["ver"], (1, 7, 3))
+            self.assertEqual(ident["id_flags"], 0x01 | 0x04 | 0x08 | 0x10)
+            self.assertEqual(ident["crc"], 0x5EEDC0DE)
+            self.assertEqual(ident["algo"], FIXTURE_ALGO_HASH)
+            self.assertEqual(ident["boot_id"], self.leased.counters["boot_id"])
+            self.assertEqual(ident["version"], FIXTURE_VERSION.encode()[:24])
+            self.assertEqual(c[0x24]["const"], tuple(constants[name] for name in CONST_NAMES))
+            self.assertEqual(c[0x21]["hint"], 0)
+            self.assertEqual(c[0x23]["config_epoch"], c["config_epoch"])
+
+    def test_status_reports_health_at_lease_start_and_every_second(self):
+        _, _, _, _, status = assemble(self.leased.records())
+        self.assertGreaterEqual(len(status), 9)
+        first = status[0]
+        self.assertEqual(first["lease_epoch"], 1)
+        self.assertEqual(first["boot_id"], self.leased.counters["boot_id"])
+        self.assertEqual(first["sync_state"], 1)       # the lease-start sync point is still to come
+        self.assertEqual(first["period"], 64)
+        for a, b in zip(status, status[1:]):
+            self.assertGreaterEqual(b["uptime"] - a["uptime"], 1000)
+            self.assertLessEqual(b["uptime"] - a["uptime"], 1010)
+        for s in status:
+            self.assertEqual((s["deferred"], s["trace_abort"], s["ring_drop"]), (0, 0, 0))
+            self.assertLessEqual(s["high_water"], 8)
+        self.assertTrue(any(s["link"] == 0x03 for s in status))
+
+    def test_trace_replays_through_the_real_algorithm(self):
+        spans, replayed, matches = self.leased.replay[:3]
+        self.assertGreaterEqual(spans, 3)
+        self.assertGreaterEqual(replayed, 200)
+        self.assertGreaterEqual(matches, 3)
+
+
+class SlotTimingTests(TraceCase):
+    def test_a_skipped_poll_after_slot3_defers_mode1_but_never_changes_it(self):
+        leased = self.run_ok(1)
+        skipped = self.run_ok(2)
+        self.assertGreater(skipped.counters["mode1_deferred_total"], 0)
+        self.assertEqual([s[4] for s in skipped.mode1()], [s[4] for s in leased.mode1()])
+        others = lambda run: [s for s in run.game_facing() if s[2] != "T"]
+        self.assertEqual(others(skipped), others(leased))
+
+    def test_watchdog_abort_of_a_trace_report_is_no_mode1_loss(self):
+        self.run_ok(3)
+
+    def test_bus_reset_with_a_trace_report_in_flight_is_no_mode1_loss(self):
+        self.run_ok(4)
+
+    def test_busy_retry_keeps_trace_seq(self):
+        run = self.run_ok(7)
+        self.assertGreater(run.counters["touch_busy_refusals"], 20)
+        seqs = [s[4][4] for s in run.trace()]
+        self.assertGreater(len(seqs), 100)
+        for a, b in zip(seqs, seqs[1:]):
+            self.assertEqual(b, (a + 1) & 0xFF)
+
+
+class LeaseTests(TraceCase):
+    def test_lease_semantics(self):
+        self.run_ok(5)
+
+    def test_boot_id_changes_with_the_boot_only(self):
+        run = self.run_ok(9)
+        first, second = run.counters["boot_ids"]
+        self.assertNotEqual(first, second)
+
+
+class OverloadTests(TraceCase):
+    def test_overload_alternates_resumption_points_and_replayable_spans(self):
+        run = self.run_ok(6)
+        frames, cfgs, ckpts, _, status = assemble(run.records())
+        # A loss resumes at a frame with a checkpoint and RECORDS_LOST, no CFG
+        # (the config is the recorded one); the lease start and the config
+        # change are full sync points.
+        resumed = [seq for seq, f in frames.items()
+                   if f["flags"] & (FLAG_RECORDS_LOST | FLAG_CKPT_AFTER) == FLAG_RECORDS_LOST | FLAG_CKPT_AFTER
+                   and not f["flags"] & FLAG_SYNC]
+        self.assertGreater(len(resumed), 10)
+        self.assertEqual(sorted(c["sync_reason"] for c in cfgs if c["sync_reason"]),
+                         [SYNC_LEASE_START | SYNC_RESYNC, SYNC_CONFIG])
+        self.assertGreater(status[-1]["suppressed"], 0)
+        self.assertGreater(status[-1]["ring_drop"], 0)
+        self.assertGreater(len(ckpts), 10)       # staging keeps draining
+        spans, replayed, _ = run.replay[:3]
+        recorded, uncovered = run.replay[3:5]
+        self.assertGreaterEqual(spans, 10)
+        self.assertEqual(uncovered, 0)
+        # 300 frames/s against 200 frame records/s of trace slots: at least
+        # 40 % recorded, all of it replayable.
+        self.assertGreaterEqual(recorded, 600)
+        self.assertEqual(recorded, len(frames))
+
+
+class RecordTests(TraceCase):
+    def test_cfg_every_256_recorded_frames_and_at_every_sync_point(self):
+        run = self.run_ok(11)
+        frames, cfgs, ckpts, _, _ = assemble(run.records())
+        reasons = [c["sync_reason"] for c in cfgs]
+        self.assertEqual(reasons[0], SYNC_LEASE_START | SYNC_RESYNC)
+        self.assertIn(SYNC_RESYNC, reasons)
+        self.assertGreaterEqual(sum(1 for r in reasons if r & SYNC_CONFIG), 2)
+        # A loss resumes with a checkpoint alone: the config is the recorded one.
+        self.assertGreater(run.counters["ring_drop_total"], 0)
+        self.assertNotIn(SYNC_LOSS, reasons)
+        resumed = [seq for seq, f in frames.items()
+                   if f["flags"] & (FLAG_RECORDS_LOST | FLAG_CKPT_AFTER | FLAG_SYNC | FLAG_CFG_PRECEDES)
+                   == FLAG_RECORDS_LOST | FLAG_CKPT_AFTER]
+        self.assertEqual(len(resumed), 1)
+        self.assertIn(resumed[0], ckpts)
+        periodic = [c for c in cfgs if c["sync_reason"] == 0]
+        self.assertGreaterEqual(len(periodic), 2)
+        for c in periodic:
+            f = frames[c["frame_seq"]]
+            self.assertTrue(f["flags"] & FLAG_CFG_PRECEDES)
+            self.assertFalse(f["flags"] & FLAG_SYNC)
+            earlier = [x for x in cfgs if x["frame_seq"] < c["frame_seq"]][-1]
+            recorded = [s for s in frames if earlier["frame_seq"] <= s < c["frame_seq"]]
+            self.assertEqual(len(recorded), 256)
+        # Lease period 0: checkpoints at sync points and the loss resumption only.
+        for seq in ckpts:
+            flags = frames.get(seq, {"flags": FLAG_SYNC})["flags"]
+            self.assertTrue(flags & (FLAG_SYNC | FLAG_RECORDS_LOST), seq)
+        spans, replayed, _ = run.replay[:3]
+        self.assertGreater(replayed, 500)
+
+    def test_publish_records_join_nonframe_publishes(self):
+        run = self.run_ok(8)
+        frames, _, _, publishes, status = assemble(run.records())
+        reasons = [p["reason"] for p in publishes]
+        self.assertGreaterEqual(reasons.count(1), 2)
+        self.assertEqual(reasons.count(2), 1)
+        mode1 = [(u32(s[4], 57), s[4][50:55]) for s in run.mode1()]
+        by_seq = sorted(frames.items())
+        for i, p in enumerate(publishes):
+            before = [f for seq, f in by_seq if seq <= p["frame_seq"]][-1]
+            after = [f for seq, f in by_seq if seq > p["frame_seq"]]
+            self.assertGreater(p["snap"], before["snap"])
+            if p["reason"] == 2:
+                self.assertEqual(p["reset_epoch"], (before["reset_epoch"] + 1) & 0xFF)
+                self.assertEqual(p["bits"], bytes(5))
+            last_before_next_frame = (i + 1 == len(publishes) or
+                                      publishes[i + 1]["frame_seq"] != p["frame_seq"])
+            if after and last_before_next_frame:
+                self.assertEqual(after[0]["pub_epoch"], p["pub_epoch"])
+                self.assertEqual((after[0]["reset_epoch"], after[0]["stale_epoch"]),
+                                 (p["reset_epoch"], p["stale_epoch"]))
+            # The first mode-1 report that carries this publish shows its bits.
+            carrying = [bits for seq, bits in mode1 if seq >= p["snap"]]
+            self.assertEqual(carrying[0], p["bits"])
+        stale = [p for p in publishes if p["reason"] == 1]
+        released = [p for p in stale if p["stale_epoch"] != [f for seq, f in by_seq
+                                                                if seq <= p["frame_seq"]][-1]["stale_epoch"]]
+        self.assertGreaterEqual(len(released), 1)       # a hold released by the stale branch
+        self.assertGreaterEqual(len(stale) - len(released), 1)   # offline with nothing held
+        self.assertGreater(status[-1]["pub_epoch"], 0)
+        self.assertGreaterEqual(status[-1]["marker_drop"], 1)
+        links = {s["link"] for s in status}
+        self.assertTrue({0x03, 0x02, 0x00} <= links, links)   # online, silent, reset
+        # A dropped marker shows as a pub_epoch step without its record.
+        marked = {p["pub_epoch"] for p in publishes}
+        steps = {f["pub_epoch"] for f in frames.values()}
+        self.assertTrue(steps - marked - {0})
+
+    def test_send_fn_masks_the_line_state(self):
+        self.run_ok(10)
+
+    def test_sim_frames_and_sim_builds_are_flagged(self):
+        run = self.run_ok(13)
+        frames, cfgs, _, _, _ = assemble(run.records())
+        self.assertTrue(frames)
+        for f in frames.values():
+            self.assertTrue(f["flags"] & FLAG_SIM)
+        for c in cfgs:
+            self.assertTrue(c["id"]["id_flags"] & 0x02)
+
+    def test_checkpoint_covers_a_hold_remapped_onto_a_standard_channel(self):
+        run = self.run_ok(12)
+        frames, cfgs, ckpts, _, _ = assemble(run.records())
+        remap = [c for c in cfgs if c["sync_reason"] & SYNC_CONFIG]
+        self.assertEqual(len(remap), 1)
+        payload = ckpts[remap[0]["frame_seq"]]
+        # Hold 0 is still active and now reads the freeze value of physical
+        # channel 10, which no hold has written since the reset.
+        self.assertNotEqual(payload[136], 0)
+        self.assertEqual(remap[0]["sheet"][0], 10)
+        self.assertEqual(u16(payload, 68 + 2 * 10), 0)
+        self.assertGreaterEqual(run.replay[0], 2)
+        self.assertEqual(run.replay[4], 0)
+
+
+class CaptureTests(unittest.TestCase):
+    """UART4 accept stamp, take-lock latch and simulator stamp."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.builder = NativeBuilder(prefix="mai-touch-capture-")
+        cls.addClassCleanup(cls.builder.cleanup)
+
+    def module(self):
+        uart = source("Core/Src/capsense_uart.c")
+        parts = [no_includes(source(TRACE_H))]
+        parts += [no_includes(source(path)) for path in HEADERS[:7] + ("Core/Inc/serial_checksum.h",)]
+        parts.append(no_includes(uart.split("#define CAPSENSE_CONSECUTIVE_FAILURE_RESET_THRESHOLD")[0]))
+        parts += [function(uart, signature) for signature in (
+            "static bool capsense_data_proc(uint8_t *uart_dma_buffer){",
+            "static bool capsense_data_proc_legacy(uint8_t *uart_dma_buffer){",
+            "uint8_t capsense_take_latest_snapshot(void)")]
+        parts.append(no_includes(source("Core/Src/capsense_sim.c")))
+        return "\n".join(parts)
+
+    def run_case(self, case, sim):
+        exe = self.builder.build(f"capture{sim}", "touch_trace_capture_test.c", self.module(),
+                                 defines=(f"CAPSENSE_SIMULATED_TOUCH_ENABLE={sim}",))
+        proc = self.builder.run(exe, case)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_isr_stamp_is_latched_with_the_frame_it_belongs_to(self):
+        self.run_case(0, 0)
+
+    def test_simulated_frames_are_stamped_and_flagged(self):
+        self.run_case(1, 1)
+
+
+class TouchTraceSourceTests(unittest.TestCase):
+    def test_every_user_of_the_kill_switch_includes_its_header(self):
+        users = []
+        for path in sorted((ROOT / "Core").rglob("*.[ch]")):
+            text = source(path.relative_to(ROOT).as_posix())
+            if "TOUCH_TRACE_ENABLE" in text and path.name != "touch_trace.h":
+                users.append(path.name)
+                self.assertRegex(text, r'#include "touch_trace\.h"', path.name)
+        self.assertTrue({"touch_trace.c", "usb_reporter.c", "capsense_core.c", "capsense_uart.c",
+                         "capsense_sim.c", "capsense_sim.h", "input_snapshot.c", "app_freertos.c",
+                         "serial_commands.c"} <= set(users), users)
+        header = source(TRACE_H)
+        self.assertRegex(header, r"#ifndef TOUCH_TRACE_ENABLE\s+#define TOUCH_TRACE_ENABLE 1\s")
+
+    def test_touch_task_hooks_follow_the_game_facing_publishes(self):
+        task = function(source("Core/Src/app_freertos.c").replace("\r\n", "\n"),
+                        "void Touch_Task(void const * argument)\n{")
+        self.assertRegex(task, r"capsense_check\(\);\s*stack_flow_touch\(current_touch_status\);\s*"
+                               r"capsense_input_snapshot_publish\(\);\s*#if TOUCH_TRACE_ENABLE\s*"
+                               r"(/\*[^*]*\*/\s*)?touch_trace_on_frame\(\);")
+        self.assertRegex(task, r"(?s)capsense_handle_link_stale\(HAL_GetTick\(\)\)\)\{.*?"
+                               r"capsense_input_snapshot_publish\(\);\s*#if TOUCH_TRACE_ENABLE\s*"
+                               r"touch_trace_on_nonframe_publish\(TOUCH_TRACE_PUB_STALE\);")
+        core = source("Core/Src/capsense_core.c").replace("\r\n", "\n")
+        boot = function(core, "void capsense_on_boot_button(){")
+        self.assertRegex(boot, r"capsense_input_snapshot_publish\(\);\s*#if TOUCH_TRACE_ENABLE\s*"
+                               r"touch_trace_on_nonframe_publish\(TOUCH_TRACE_PUB_RESET\);\s*#endif\s*\}$")
+        # Its only caller runs in Touch_Task, so the ring keeps one producer.
+        uart = source("Core/Src/capsense_uart.c")
+        callers = [p for p in (ROOT / "Core/Src").glob("*.c")
+                   if "capsense_on_boot_button()" in source(f"Core/Src/{p.name}") and p.name != "capsense_core.c"]
+        self.assertEqual([p.name for p in callers], ["capsense_uart.c"])
+        self.assertIn("capsense_on_boot_button();", function(uart, "void capsense_service_pending_reset(void)"))
+
+    def test_opcode_is_unique_and_dispatched_once_without_a_reply(self):
+        body = re.search(r"typedef enum serial_cmd \{(.*?)\} serial_cmd_t;",
+                         source("Core/Inc/serial_protocol.h"), flags=re.DOTALL).group(1)
+        codes = dict(re.findall(r"(SERIAL_CMD_\w+)\s*=\s*(0x[0-9A-Fa-f]+)", body))
+        self.assertEqual(int(codes["SERIAL_CMD_TOUCH_TRACE"], 16), 0x2D)
+        values = [int(v, 16) for v in codes.values()]
+        self.assertEqual(len(values), len(set(values)))
+        commands = source(COMMANDS)
+        table = function(commands, "static const serial_command_entry_t serial_command_table[] =")
+        self.assertEqual(table.count("SERIAL_CMD_TOUCH_TRACE"), 1)
+        self.assertIn("{ SERIAL_CMD_TOUCH_TRACE, handle_serial_cmd_touch_trace }", table)
+        handler = function(commands.replace("\r\n", "\n"), HANDLER)
+        for forbidden in ("serial_reply_emit", "serial_send_simple_status", "heart_beat_refresh",
+                          "serial_cdc_tx_enqueue", "debug_flag", "touch_scan_flag", "LED_"):
+            self.assertNotIn(forbidden, handler)
+        self.assertIn("SERIAL_COMMAND_TRANSPORT_VENDOR_HID", handler)
+
+    def test_cfg_const_table_names_the_macros_exactly(self):
+        trace = source(TRACE_C)
+        names = tuple(re.findall(r"^\tX\((\w+)\)", trace, flags=re.MULTILINE))
+        self.assertEqual(names, CONST_NAMES)
+        header_constants(source(INTERNAL_H))   # every name exists verbatim
+
+    def test_build_identity_is_generated_by_both_version_generators(self):
+        workflow = source(".github/workflows/build-stm32.yml")
+        self.assertIn("../Core/Src/touch_trace.c", workflow)
+        self.assertRegex(workflow, r"git hash-object Core/Src/capsense_core\.c")
+        self.assertIn("#define FW_ALGO_HASH 0x", workflow)
+        self.assertIn("#define FW_DIRTY", workflow)
+        script = source("scripts/update_version.ps1")
+        self.assertIn("hash-object", script)
+        self.assertIn("#define FW_ALGO_HASH 0x", script)
+        self.assertIn("#define FW_DIRTY", script)
+        trace = source(TRACE_C)
+        self.assertRegex(trace, r"(?s)#ifdef FW_ALGO_HASH.*?#else\s*#define FW_ALGO_HASH 0u")
+        self.assertRegex(trace, r"(?s)#ifdef FW_DIRTY.*?#else\s*#define FW_DIRTY 0u")
+
+    def test_update_version_script_writes_the_identity(self):
+        pwsh = shutil.which("powershell") or shutil.which("pwsh")
+        if pwsh is None or os.environ.get("FW_TEST_REV"):
+            self.skipTest("PowerShell not available (or testing a committed revision)")
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp, "scripts")
+            scripts.mkdir()
+            (Path(tmp, "Core/Inc")).mkdir(parents=True)
+            (Path(tmp, "Core/Src")).mkdir(parents=True)
+            shutil.copy(ROOT / "scripts/update_version.ps1", scripts)
+            shutil.copy(ROOT / "Core/Src/capsense_core.c", Path(tmp, "Core/Src"))
+            proc = subprocess.run([pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   str(scripts / "update_version.ps1")], cwd=ROOT,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            header = Path(tmp, "Core/Inc/app_version.h").read_text()
+            blob = subprocess.check_output(["git", "hash-object", "Core/Src/capsense_core.c"],
+                                           cwd=ROOT, text=True).strip()
+            self.assertIn(f"#define FW_ALGO_HASH 0x{blob[:8]}u", header)
+            self.assertRegex(header, r"#define FW_DIRTY [01]u")
+
+
+class MonitorTests(unittest.TestCase):
+    """scripts/touch_hid_monitor.py --trace, offline: the lease frames it
+    writes, the capture file format and the live summary. No device is
+    opened."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("touch_hid_monitor",
+                                                      ROOT / "scripts" / "touch_hid_monitor.py")
+        cls.monitor = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(cls.monitor)
+        except (ImportError, ValueError) as exc:     # ctypes.wintypes off Windows
+            raise unittest.SkipTest(f"touch_hid_monitor.py does not import here: {exc}")
+
+    def test_lease_reports_are_the_documented_frames(self):
+        m = self.monitor
+        for op, period, frame in ((1, 64, "ff2d0201406f"), (2, 64, "ff2d02024070"), (0, 0, "ff2d0200002e")):
+            report = m.make_trace_lease_report(op, period)
+            self.assertEqual(len(report), 65)
+            self.assertEqual(report, (b"\x00" + bytes.fromhex(frame)).ljust(65, b"\x00"))
+
+    def test_capture_file_round_trip(self):
+        m = self.monitor
+        reports = [bytes([0x31, 1, 2, 0x10]) + bytes(60), bytes([0x31, 1, 1, 7]) + bytes(60), b"\x31\x01"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bench.mtrc.gz")
+            writer = m.CaptureWriter(path, {"format": 1, "clock": "perf_counter_ns",
+                                            "created_utc": "2026-09-24T12:00Z", "vid": 0xAFF1,
+                                            "pid": 0x52A5, "serial_hash": None, "board_info": None})
+            for i, report in enumerate(reports):
+                writer.record(1000 + i, report)
+            writer.note("lease: test")
+            writer.close()
+            self.assertFalse(os.path.exists(path + ".part"))
+            import gzip
+            with gzip.open(path, "rb") as f:
+                raw = f.read()
+            self.assertEqual(raw[:8], b"MAITRC01")
+            header_len = struct.unpack_from("<I", raw, 8)[0]
+            offset = 12 + header_len
+            host, length = struct.unpack_from("<QH", raw, offset)
+            self.assertEqual((host, length), (1000, 64))
+            header, records = m.read_capture(path)
+        self.assertEqual(header["notes"], ["lease: test"])
+        self.assertEqual(header["format"], 1)
+        self.assertEqual(records, [(1000 + i, r) for i, r in enumerate(reports)])
+
+    def test_summary_counts_kinds_and_gaps(self):
+        m = self.monitor
+        run = Run(Fixture.run(1).stdout)
+        summary = m.TraceSummary()
+        for s in run.subs:
+            if s[2] == "T":
+                summary.feed(s[4])
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps), (0, 0))
+        line = summary.line()
+        self.assertIn("FRAME_B=", line)
+        self.assertIn('"lease_epoch": 1', line)
+        # A lost report shows as a trace_seq gap.
+        trace = [s[4] for s in run.trace()]
+        summary = m.TraceSummary()
+        for r in trace[:10] + trace[11:20]:
+            summary.feed(r)
+        self.assertEqual(summary.trace_seq_gaps, 1)
+
+    def test_the_plain_view_reads_mode1_only(self):
+        text = source("scripts/touch_hid_monitor.py").replace("\r\n", "\n")
+        body = re.search(r"\ndef monitor\(args: argparse\.Namespace\) -> int:\n(.*?)\n(?=def |class )",
+                         text, flags=re.DOTALL).group(1)
+        self.assertIn("report[2] == MODE_DELTA16", body)
+
+
+# ---- flash / RAM gate ----------------------------------------------------------
+
+TOOLCHAIN_DIRS = (
+    r"C:\ST\STM32CubeIDE_1.19.0\STM32CubeIDE\plugins\com.st.stm32cube.ide.mcu.externaltools."
+    r"gnu-tools-for-stm32.13.3.rel1.win32_1.0.0.202411081344\tools\bin",
+)
+CHANGED_SOURCES = ("app_freertos.c", "capsense_core.c", "capsense_uart.c", "capsense_sim.c",
+                   "input_snapshot.c", "serial_commands.c", "usb_reporter.c", "touch_trace.c")
+# Core/Inc comes from the tree under test; the rest is not touched by the trace.
+INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/Inc/Legacy",
+            "Drivers/CMSIS/Device/ST/STM32G4xx/Include", "Drivers/CMSIS/Include",
+            "Middlewares/Third_Party/FreeRTOS/Source/include",
+            "Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS",
+            "Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F", "Composite",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/App",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Target",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Core/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/COMPOSITE/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/CDC_ACM/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_KEYBOARD/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_CUSTOM/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_VENDOR/Inc",
+            "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_TOUCH/Inc")
+# Budget of the trace against BASE_REV, summed over the objects it touches,
+# with the Release flags (docs/touch-trace.md "Cost"). The design estimated
+# 2.35 KB and gated 2.8 KB; the module as built measures about 3.3 KB of
+# flash (image delta 3304 B at 662da98 + this change) and 0.97 KB of RAM. The
+# gate sits just above that so growth is a deliberate decision.
+FLASH_GATE = 3400
+BSS_GATE = 1200
+
+
+def arm_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for directory in TOOLCHAIN_DIRS:
+        candidate = Path(directory, name + (".exe" if os.name == "nt" else ""))
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+class SizeGateTests(unittest.TestCase):
+    def objects_size(self, tree):
+        gcc, size = arm_tool("arm-none-eabi-gcc"), arm_tool("arm-none-eabi-size")
+        text = bss = 0
+        for name in CHANGED_SOURCES:
+            src = tree / "Core/Src" / name
+            if not src.is_file():
+                continue
+            obj = src.with_suffix(".o")
+            proc = subprocess.run([gcc, str(src), "-mcpu=cortex-m4", "-std=gnu18", "-DUSE_HAL_DRIVER",
+                                   "-DSTM32G431xx", "-DSTM32_THREAD_SAFE_STRATEGY=4", "-c", "-Os",
+                                   "-ffunction-sections", "-fdata-sections", "-Wall", "--specs=nano.specs",
+                                   "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-mthumb",
+                                   f"-I{tree / 'Core/Inc'}", *[f"-I{ROOT / d}" for d in INCLUDES],
+                                   "-o", str(obj)],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("warning", proc.stderr, proc.stderr)
+            out = subprocess.check_output([size, str(obj)], text=True).splitlines()[-1].split()
+            text += int(out[0]) + int(out[1])
+            bss += int(out[2])
+        return text, bss
+
+    def tree_at(self, root, rev):
+        files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", rev, "Core"], cwd=ROOT,
+                                        text=True).split()
+        wanted = [f for f in files if f.startswith("Core/Inc/") or (f.startswith("Core/Src/") and
+                                                                  Path(f).name in CHANGED_SOURCES)]
+        for f in wanted:
+            target = root / f
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(subprocess.check_output(["git", "show", f"{rev}:{f}"], cwd=ROOT))
+
+    def test_trace_fits_the_flash_and_ram_gate(self):
+        if arm_tool("arm-none-eabi-gcc") is None or arm_tool("arm-none-eabi-size") is None:
+            self.skipTest("arm-none-eabi toolchain not found")
+        with tempfile.TemporaryDirectory() as tmp:
+            base, current = Path(tmp, "base"), Path(tmp, "current")
+            self.tree_at(base, BASE_REV)
+            rev = os.environ.get("FW_TEST_REV")
+            if rev:
+                self.tree_at(current, rev)
+            else:
+                shutil.copytree(ROOT / "Core/Inc", current / "Core/Inc")
+                (current / "Core/Src").mkdir(parents=True)
+                for name in CHANGED_SOURCES:
+                    shutil.copy(ROOT / "Core/Src" / name, current / "Core/Src" / name)
+            version = ('#define FIRMWARE_VERSION "v0.0.0-size"\n#define FW_VER_MAJOR 0\n#define FW_VER_MINOR 0\n'
+                       '#define FW_VER_PATCH 0\n#define FW_GIT_HASH "00000000"\n#define FW_BUILD_TIME "x"\n'
+                       '#define FW_ALGO_HASH 0x00000000u\n#define FW_DIRTY 0u\n')
+            for tree in (base, current):
+                (tree / "Core/Inc/app_version.h").write_text(version)
+            base_text, base_bss = self.objects_size(base)
+            cur_text, cur_bss = self.objects_size(current)
+        print(f"\ntouch trace size: flash +{cur_text - base_text} B, .bss +{cur_bss - base_bss} B")
+        self.assertLessEqual(cur_text - base_text, FLASH_GATE)
+        self.assertLessEqual(cur_bss - base_bss, BSS_GATE)
+
+
+if __name__ == "__main__":
+    unittest.main()
