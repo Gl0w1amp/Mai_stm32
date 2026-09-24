@@ -108,7 +108,7 @@ order: exactly what `capsense_check()` consumed.
 | 49 | 1 | `config_epoch`: +1 when the thresholds or the sheet changed |
 | 50 | 1 | flags (below) |
 | 51 | 2 | low 16 bits of the PSoC frame counter at the take |
-| 53 | 4 | `snapshot_seq` of this frame's publish: the MI_05 mode-1 reports that carry this frame have it at byte 57 |
+| 53 | 4 | `snapshot_seq` of this frame's publish (u32); see [Joining mode 1](#joining-mode-1) |
 | 57 | 1 | game path (below), when sent |
 | 58 | 1 | `lease_epoch` |
 | 59 | 2 | `boot_id`, low 16 bits |
@@ -140,7 +140,7 @@ order: exactly what `capsense_check()` consumed.
 |---|---|
 | 16 | reason: 1 = the link went offline (a contact may or may not have been released), 2 = link reset |
 | 17 | `pub_epoch` after this publish |
-| 18 | `snapshot_seq` of this publish (u32) |
+| 18 | `snapshot_seq` of this publish (u32); see [Joining mode 1](#joining-mode-1) |
 | 22 | touch bits after it (5 bytes) |
 | 27 | device us after it (u32) |
 | 31, 32 | `reset_epoch`, `stale_epoch` |
@@ -149,6 +149,20 @@ A publish without a frame changes no algorithm state that the next frame's
 epochs do not show, so it is no sync point. A marker that did not fit is counted
 (STATUS `publish_marker_drop`) and shows as a `pub_epoch` step without its
 record.
+
+### Joining mode 1
+
+Touch and button publishes take their `snapshot_seq` from one counter, and the
+buttons publish every 3 ms, so the `snapshot_seq` in a mode-1 report (bytes
+57..60) is usually a button publish's, not the touch publish's it carries. Do
+not join on equality. The mode-1 reports that carry the touch data of a FRAME_B
+or PUBLISH are those whose `snapshot_seq` is at least the record's and below
+that of the next touch publish (the next FRAME_B or PUBLISH, ordered by
+`snapshot_seq`, compared modulo 2^32). The range is exact only when that next
+publish was recorded. After a lost record (RECORDS_LOST, a `frame_seq` gap, a
+`pub_epoch` step without its PUBLISH) the range runs to the next record that is
+present, so it also holds the mode-1 reports of the unrecorded publishes in
+between.
 
 ### CFG records
 
@@ -205,7 +219,7 @@ Bytes 0..286 come from `capsense_trace_export_state()` in `capsense_core.c`.
 | 50..54 | `reset_epoch`, `stale_epoch`, `pub_epoch`, `config_epoch`, `lease_epoch` |
 | 55 | checkpoint period in effect |
 | 56 | ring high-water mark (0..8) |
-| 57 | 1 = a sync point is pending |
+| 57 | 1 = a sync point or a loss resumption is pending |
 | 58 | `publish_marker_drop` (u8) |
 | 59 | link: bit 0 online, bit 1 protocol locked |
 
