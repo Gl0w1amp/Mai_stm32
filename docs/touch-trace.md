@@ -270,6 +270,24 @@ trace records what fits (42 % of the frames at 300 fps in the host model, which
 also stalls the host for 40 ms) and every recorded span stays replayable. A host that skips a poll after a slot-3 report
 can delay the next mode-1 part by one pass; STATUS counts it.
 
+**Host phase bands (measured on the bench, not in the host model).** The host
+takes MI_05 once per USB frame, and the MCU clock (HSI16, no crystal) runs
+600 to 960 ppm off the host's frames on the bench board, so the phase of the
+host's poll against UsbTx_Task's 1 ms pass slides through a whole millisecond
+about every 1.3 s. In 60 to 265 ms of each such cycle (median 80 ms) the host
+collects each report only after the next pass has looked at the endpoint:
+mode-1 part 1 then goes at 2 ms instead of 1, with or without a lease
+(`not_ready_retry` of `0x29`, about 7 % of the frames), and the trace gets no
+slot at all, because part 1 takes slot 2 and the endpoint is still busy at
+slot 3. At the PSoC's rate the ring rides out most bands; a long one, or one
+right after a CFG set, drops a frame and recording resumes with a checkpoint
+(RECORDS_LOST). Bench, SIM image at 33 fps for 30 minutes: 26 losses, 34 of
+59,955 frames not recorded, every recorded frame and all 922 checkpoints
+replayed exactly, mode 1 untouched (`mode1_deferred` 0, no drop). At 200 fps
+(the default SIM image) every band costs a loss and about 92 % of the frames
+are recorded. A tool's what-if that runs free across such a loss is
+approximate after it.
+
 ## Timing
 
 `rx_us`, `send_us` and PUBLISH times are device microseconds: the HAL tick times

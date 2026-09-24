@@ -198,6 +198,9 @@ alone, with RECORDS_LOST; checkpoints every 64 recorded frames; CFG every
 report in slot 2 of each 5 ms window and a second in slot 3 under backlog,
 and the device clock drifts against the host. It models the rules, so it
 cannot catch a firmware that deviates from them: that takes a real capture.
+It does not model the host phase bands in which the trace gets no slot
+(docs/touch-trace.md, "Recording rules"), so its captures lose fewer frames
+than a board does at the same rate.
 
 Tests (in the host suite, `python3 -m unittest discover -s tests`):
 `tests/test_capsense_replay.py` (golden A/D and B/C/E sequences, the exact
