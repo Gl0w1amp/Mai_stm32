@@ -1,12 +1,27 @@
 #!/usr/bin/env python3
-"""Monitor the Curva Mai touch-strength HID stream on Windows."""
+"""Monitor the Curva Mai touch-strength HID stream on Windows.
+
+--trace FILE holds a touch-trace lease (command 0x2D on the vendor HID
+collection) and records every MI_05 report, mode 1 and the mode-2 trace, to a
+bench capture file (docs/touch-trace.md, "Bench capture"). It is the
+play-compatible replacement for RAW_34 captures: MI_01, CDC and the mode-1
+touch stream keep going unchanged while it runs.
+"""
 
 from __future__ import annotations
 
 import argparse
+import collections
 import ctypes
+import datetime
+import gzip
+import hashlib
+import json
+import os
+import shutil
 import struct
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -15,9 +30,24 @@ VID_DEFAULT = 0xAFF1
 PID_DEFAULT = 0x52A5
 TOUCH_USAGE_PAGE = 0xFF00
 TOUCH_USAGE = 0x31
+VENDOR_USAGE_PAGE = 0xFFCA
+VENDOR_USAGE = 0x0002
 REPORT_ID = 0x31
+MODE_DELTA16 = 1
+MODE_TRACE = 2
 SERIAL_CMD_GET_CAPSENSE_UART_STATS = 0x18
 SERIAL_CMD_GET_TOUCH_HID_STATS = 0x29
+SERIAL_CMD_TOUCH_TRACE = 0x2D
+TRACE_OP_STOP = 0
+TRACE_OP_REFRESH = 1
+TRACE_OP_RESYNC = 2
+TRACE_REFRESH_S = 1.0          # the lease lapses 3 s after the last refresh
+CAPTURE_MAGIC = b"MAITRC01"
+TRACE_KIND_NAMES = {
+    0x10: "FRAME_A", 0x11: "FRAME_B", 0x12: "PUBLISH", 0x20: "CFG_ID", 0x21: "CFG_SHEET",
+    0x22: "CFG_THR_A", 0x23: "CFG_THR_B", 0x24: "CFG_CONST", 0x28: "STATUS",
+    0x30: "CKPT0", 0x31: "CKPT1", 0x32: "CKPT2", 0x33: "CKPT3", 0x34: "CKPT4", 0x35: "CKPT5",
+}
 
 
 def make_serial_frame(command: int, payload: bytes = b"") -> bytes:
@@ -25,6 +55,120 @@ def make_serial_frame(command: int, payload: bytes = b"") -> bytes:
     frame.extend(payload)
     frame.append(sum(frame) & 0xFF)
     return bytes(frame)
+
+
+def make_trace_lease_report(op: int, checkpoint_period: int) -> bytes:
+    """65-byte vendor HID output report (report ID 0, no ID in the data):
+    FF 2D 02 op period checksum, zero padded. The firmware never replies."""
+    frame = make_serial_frame(SERIAL_CMD_TOUCH_TRACE, bytes([op & 0xFF, checkpoint_period & 0xFF]))
+    return (b"\x00" + frame).ljust(65, b"\x00")
+
+
+class CaptureWriter:
+    """Bench capture file: gzip of magic, u32 header length, JSON header, then
+    per report u64 host_time_ns (perf_counter_ns after the read returned),
+    u16 length and the report bytes (report ID first). The header carries the
+    notes of the whole capture, so records go to a side file first and the
+    gzip is assembled on close."""
+
+    def __init__(self, path: str, header: dict) -> None:
+        self.path = path
+        self.header = dict(header)
+        self.notes: list[str] = []
+        self.part_path = path + ".part"
+        self.part = open(self.part_path, "wb")
+        self.count = 0
+
+    def note(self, text: str) -> None:
+        self.notes.append(text)
+
+    def record(self, host_time_ns: int, report: bytes) -> None:
+        self.part.write(struct.pack("<QH", host_time_ns, len(report)))
+        self.part.write(report)
+        self.count += 1
+
+    def close(self) -> None:
+        self.part.close()
+        header = dict(self.header, notes=self.notes)
+        blob = json.dumps(header, sort_keys=True).encode("utf-8")
+        with gzip.open(self.path, "wb") as out, open(self.part_path, "rb") as part:
+            out.write(CAPTURE_MAGIC)
+            out.write(struct.pack("<I", len(blob)))
+            out.write(blob)
+            shutil.copyfileobj(part, out, 1 << 16)
+        os.remove(self.part_path)
+
+
+def read_capture(path: str):
+    """(header dict, [(host_time_ns, report bytes)]) of a bench capture file."""
+    with gzip.open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != CAPTURE_MAGIC:
+        raise ValueError(f"{path}: not a bench capture file")
+    (header_len,) = struct.unpack_from("<I", data, 8)
+    header = json.loads(data[12:12 + header_len].decode("utf-8"))
+    records = []
+    offset = 12 + header_len
+    while offset + 10 <= len(data):
+        host_ns, length = struct.unpack_from("<QH", data, offset)
+        offset += 10
+        records.append((host_ns, data[offset:offset + length]))
+        offset += length
+    return header, records
+
+
+class TraceSummary:
+    """Per-interval counts of what arrived, and the gaps that matter: trace_seq
+    (a report lost on the way), frame_seq between frame records and the boot
+    and lease identity from STATUS."""
+
+    def __init__(self) -> None:
+        self.kinds: collections.Counter = collections.Counter()
+        self.mode1 = 0
+        self.trace_seq = None
+        self.trace_seq_gaps = 0
+        self.frame_seq = None
+        self.frame_gaps = 0
+        self.status = None
+
+    def feed(self, report: bytes) -> None:
+        if len(report) < 16 or report[0] != REPORT_ID:
+            return
+        if report[2] == MODE_DELTA16:
+            self.mode1 += 1
+            return
+        if report[2] != MODE_TRACE:
+            return
+        kind, seq = report[3], report[4]
+        self.kinds[TRACE_KIND_NAMES.get(kind, f"0x{kind:02x}")] += 1
+        if self.trace_seq is not None and seq != (self.trace_seq + 1) & 0xFF:
+            self.trace_seq_gaps += 1
+        self.trace_seq = seq
+        frame_seq = struct.unpack_from("<I", report, 8)[0]
+        if kind == 0x11:
+            if self.frame_seq is not None and frame_seq != self.frame_seq + 1 and not report[50] & 0x60:
+                self.frame_gaps += 1
+            self.frame_seq = frame_seq
+        elif kind == 0x28 and len(report) >= 60:
+            self.status = {
+                "boot_id": f"{struct.unpack_from('<I', report, 42)[0]:08x}",
+                "lease_epoch": report[54],
+                "suppressed": struct.unpack_from("<H", report, 34)[0],
+                "ring_drop": struct.unpack_from("<H", report, 24)[0],
+                "mode1_deferred": struct.unpack_from("<H", report, 28)[0],
+                "sync_state": report[57],
+                "link": report[59],
+            }
+
+    def line(self) -> str:
+        kinds = " ".join(f"{name}={n}" for name, n in sorted(self.kinds.items()))
+        text = (f"mode1={self.mode1} {kinds or 'no trace reports'} "
+                f"trace_seq_gaps={self.trace_seq_gaps} frame_gaps={self.frame_gaps}")
+        if self.status:
+            text += " status=" + json.dumps(self.status, sort_keys=True)
+        self.kinds.clear()
+        self.mode1 = 0
+        return text
 
 
 def read_serial_frame(ser, wanted_command: int, timeout_s: float = 1.0) -> bytes | None:
@@ -183,6 +327,7 @@ class HidApi:
     OPEN_EXISTING = 3
     FILE_FLAG_OVERLAPPED = 0x40000000
     ERROR_IO_PENDING = 997
+    ERROR_TIMEOUT = 1460
     WAIT_OBJECT_0 = 0
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     HIDP_STATUS_SUCCESS = 0x110000
@@ -253,6 +398,15 @@ class HidApi:
             wintypes.BOOL,
         ]
         self.kernel32.CancelIo.argtypes = [wintypes.HANDLE]
+        self.kernel32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(Overlapped),
+        ]
+        self.kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(Overlapped)]
+        self.hid.HidD_GetSerialNumberString.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
 
     def open(self, path: str, overlapped: bool = False):
         flags = self.FILE_FLAG_OVERLAPPED if overlapped else 0
@@ -326,6 +480,10 @@ class HidApi:
         return matches
 
     def read_one(self, handle, report_len: int, timeout_ms: int):
+        return self.read_report(handle, report_len, timeout_ms)[0]
+
+    def read_report(self, handle, report_len: int, timeout_ms: int):
+        """(report or None, Win32 error); error 0 with no report is a timeout."""
         buf = (ctypes.c_ubyte * report_len)()
         got = wintypes.DWORD(0)
         event = self.kernel32.CreateEventW(None, True, False, None)
@@ -336,16 +494,51 @@ class HidApi:
             if not ok:
                 err = ctypes.get_last_error()
                 if err != self.ERROR_IO_PENDING:
-                    return None
+                    return None, err
                 wait = self.kernel32.WaitForSingleObject(event, timeout_ms)
                 if wait != self.WAIT_OBJECT_0:
                     self.kernel32.CancelIo(handle)
-                    return None
+                    # The buffer and OVERLAPPED stay in use until the cancel
+                    # lands; a report that completed first is still a report.
+                    if self.kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(got), True):
+                        return bytes(buf[: got.value]), 0
+                    return None, 0
                 if not self.kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(got), False):
-                    return None
-            return bytes(buf[: got.value])
+                    return None, ctypes.get_last_error()
+            return bytes(buf[: got.value]), 0
         finally:
             self.kernel32.CloseHandle(event)
+
+    def write_report(self, handle, data: bytes, timeout_ms: int) -> tuple[bool, int]:
+        """Overlapped write with a bound: the firmware can NAK vendor OUT for
+        ~40 ms (a settings flash erase stalls the CPU). (ok, Win32 error)."""
+        buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        written = wintypes.DWORD(0)
+        event = self.kernel32.CreateEventW(None, True, False, None)
+        ov = Overlapped()
+        ov.hEvent = event
+        try:
+            if self.kernel32.WriteFile(handle, buf, len(data), ctypes.byref(written), ctypes.byref(ov)):
+                return True, 0
+            err = ctypes.get_last_error()
+            if err != self.ERROR_IO_PENDING:
+                return False, err
+            if self.kernel32.WaitForSingleObject(event, timeout_ms) != self.WAIT_OBJECT_0:
+                self.kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                # The buffer and OVERLAPPED stay in use until the cancel lands.
+                self.kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), True)
+                return False, self.ERROR_TIMEOUT
+            if not self.kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), False):
+                return False, ctypes.get_last_error()
+            return True, 0
+        finally:
+            self.kernel32.CloseHandle(event)
+
+    def serial_number(self, handle) -> str | None:
+        buf = ctypes.create_unicode_buffer(128)
+        if not self.hid.HidD_GetSerialNumberString(handle, buf, ctypes.sizeof(buf)):
+            return None
+        return buf.value or None
 
 
 def parse_touch_report(report: bytes) -> dict:
@@ -398,16 +591,23 @@ def monitor(args: argparse.Namespace) -> int:
         return 3
 
     packets = []
+    trace_reports = 0
     deadline = time.perf_counter() + args.duration
     try:
         while time.perf_counter() < deadline:
             report = api.read_one(handle, report_len, args.timeout_ms)
-            if report:
+            if not report:
+                continue
+            # Byte 2 names the layout: only mode 1 is the touch-strength
+            # stream; mode 2 is a touch trace some other host leases.
+            if len(report) >= 64 and report[0] == REPORT_ID and report[2] == MODE_DELTA16:
                 packets.append((time.perf_counter(), report))
+            elif len(report) >= 3 and report[2] == MODE_TRACE:
+                trace_reports += 1
     finally:
         api.close(handle)
 
-    parsed = [parse_touch_report(report) for _ts, report in packets if len(report) >= 64 and report[0] == REPORT_ID]
+    parsed = [parse_touch_report(report) for _ts, report in packets]
     part0 = [row for row in parsed if row["part"] == 0]
     part1 = [row for row in parsed if row["part"] == 1]
     nonzero = [row for row in parsed if any(row["values"]) or any(row["touch_bits"])]
@@ -433,6 +633,7 @@ def monitor(args: argparse.Namespace) -> int:
             if parsed
             else None,
             "part_boundary_interval_avg_ms": round(sum(intervals) / len(intervals), 3) if intervals else None,
+            "trace_reports_skipped": trace_reports,
         },
     )
 
@@ -460,6 +661,154 @@ def monitor(args: argparse.Namespace) -> int:
     return 0
 
 
+class LeaseWriter(threading.Thread):
+    """Holds the trace lease: op=2 (refresh + resync) after every (re)open of
+    the board, op=1 every second in between. Its own thread, so a write the
+    firmware stalls never stops the MI_05 reader."""
+
+    WRITE_TIMEOUT_MS = 50
+
+    def __init__(self, api: HidApi, period: int, capture: CaptureWriter) -> None:
+        super().__init__(daemon=True)
+        self.api = api
+        self.period = period
+        self.capture = capture
+        self.lock = threading.Lock()
+        self.handle = None
+        self.resync = False
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()
+        self.ok = 0
+        self.failed = 0
+
+    def attach(self, handle) -> None:
+        with self.lock:
+            self.handle = handle
+            self.resync = True
+        self.wake.set()
+
+    def detach(self) -> None:
+        with self.lock:
+            self.handle = None
+
+    def send(self, op: int) -> None:
+        with self.lock:
+            if self.handle is None:
+                return
+            start = time.perf_counter()
+            ok, err = self.api.write_report(self.handle, make_trace_lease_report(op, self.period),
+                                            self.WRITE_TIMEOUT_MS)
+            if ok:
+                self.ok += 1
+            else:
+                self.failed += 1
+                self.capture.note(f"lease op={op} failed error={err} "
+                                  f"after {1000 * (time.perf_counter() - start):.1f} ms")
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            with self.lock:
+                op = TRACE_OP_RESYNC if self.resync else TRACE_OP_REFRESH
+                self.resync = False
+            self.send(op)
+            self.wake.wait(TRACE_REFRESH_S)
+            self.wake.clear()
+
+
+def open_trace_collections(api: HidApi, vid: int, pid: int):
+    """(MI_05 handle, its input report length, vendor handle), or None."""
+    devices = api.enumerate_hid(vid, pid)
+    touch = [(path, caps) for path, _attrs, caps in devices
+             if caps.UsagePage == TOUCH_USAGE_PAGE and caps.Usage == TOUCH_USAGE]
+    vendor = [path for path, _attrs, caps in devices
+              if caps.UsagePage == VENDOR_USAGE_PAGE and caps.Usage == VENDOR_USAGE]
+    if not touch or not vendor:
+        return None
+    touch_handle = api.open(touch[0][0], overlapped=True)
+    vendor_handle = api.open(vendor[0], overlapped=True)
+    if (not touch_handle or touch_handle == api.INVALID_HANDLE_VALUE or
+            not vendor_handle or vendor_handle == api.INVALID_HANDLE_VALUE):
+        api.close(touch_handle)
+        api.close(vendor_handle)
+        return None
+    return touch_handle, touch[0][1].InputReportByteLength, vendor_handle
+
+
+def trace_capture(args: argparse.Namespace) -> int:
+    api = HidApi()
+    conn = open_trace_collections(api, args.vid, args.pid)
+    if conn is None:
+        print("trace: touch or vendor HID collection not found, or open failed")
+        return 2
+
+    serial = api.serial_number(conn[0])
+    created = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    capture = CaptureWriter(args.trace, {
+        "format": 1,
+        "clock": "perf_counter_ns",
+        "created_utc": created.strftime("%Y-%m-%dT%H:%MZ"),
+        "vid": args.vid,
+        "pid": args.pid,
+        # Tells the boards of one bench apart without naming them.
+        "serial_hash": hashlib.sha256(serial.encode("utf-8")).hexdigest()[:16] if serial else None,
+        "board_info": None,
+    })
+    lease = LeaseWriter(api, args.trace_period, capture)
+    summary = TraceSummary()
+    capture.note(f"lease: op=2 then op=1 every {TRACE_REFRESH_S:g} s, "
+                 f"checkpoint period {args.trace_period}")
+    lease.attach(conn[2])
+    lease.start()
+    deadline = time.perf_counter() + args.duration
+    next_line = time.perf_counter() + 1.0
+    next_open = 0.0
+    try:
+        while time.perf_counter() < deadline:
+            now = time.perf_counter()
+            if now >= next_line:
+                next_line += 1.0
+                print("trace:", summary.line() if conn else "board gone, reopening", flush=True)
+            if conn is None:
+                # Unplugged, reset or re-enumerated: reopen, and resync the
+                # lease (a reset board has a new boot_id and no lease).
+                if now >= next_open:
+                    conn = open_trace_collections(api, args.vid, args.pid)
+                    next_open = now + 1.0
+                    if conn is not None:
+                        capture.note(f"reopened at {time.perf_counter_ns()} ns")
+                        lease.attach(conn[2])
+                        continue
+                time.sleep(0.05)
+                continue
+            report, err = api.read_report(conn[0], conn[1], args.timeout_ms)
+            if report:
+                capture.record(time.perf_counter_ns(), report)
+                summary.feed(report)
+            elif err:
+                capture.note(f"read error {err} at {time.perf_counter_ns()} ns, reopening")
+                lease.detach()
+                api.close(conn[0])
+                api.close(conn[2])
+                conn = None
+    except KeyboardInterrupt:
+        capture.note("stopped by Ctrl+C")
+    finally:
+        lease.stop_event.set()
+        lease.wake.set()
+        lease.join(timeout=2.0)
+        if conn is not None:
+            # Ends the lease for every holder until its next refresh (<= 1 s).
+            lease.send(TRACE_OP_STOP)
+            capture.note("op=0 sent on exit")
+            lease.detach()
+            api.close(conn[0])
+            api.close(conn[2])
+        capture.note(f"lease writes ok={lease.ok} failed={lease.failed}")
+        capture.close()
+    print(f"trace: {capture.count} reports written to {args.trace}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vid", type=lambda value: int(value, 0), default=VID_DEFAULT)
@@ -470,7 +819,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--cdc", help="Optional CDC COM port, for example COM8")
     parser.add_argument("--reset-stats", action="store_true")
+    parser.add_argument("--trace", metavar="FILE",
+                        help="hold a touch-trace lease and record every MI_05 report to FILE "
+                             "(bench capture, .mtrc.gz) for --duration seconds or until Ctrl+C")
+    parser.add_argument("--trace-period", type=int, default=64,
+                        help="checkpoint every N recorded frames (0 = sync points only, minimum 16)")
     args = parser.parse_args(argv)
+    if args.trace:
+        return trace_capture(args)
     return monitor(args)
 
 
