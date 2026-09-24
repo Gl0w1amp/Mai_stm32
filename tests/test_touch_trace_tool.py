@@ -493,6 +493,59 @@ class MarginalGhostTests(unittest.TestCase):
                          [("G-MARGINAL", "B1", 61, 336)])
 
 
+class MissWindowTests(unittest.TestCase):
+    def test_misses_use_the_judge_window_of_the_note_type(self):
+        """1 chart ms = 10,000 ticks = 1 ms of host time. Player 0 has judge
+        timing +1.0 frame. The Touch table comes from chart.json, the Tap
+        table from the built-in copy (param_table has no Tap row)."""
+        freq = 10_000_000
+        events = []
+
+        def add(**fields):
+            events.append(aq.make_event(order=len(events), **fields))
+
+        # (index, class code, EJudgeType, button, TouchSensorType, appear ms)
+        notes = [(0, 7, 3, 1, 0, 2000.0),     # TouchNoteB B2: Touch is judged to Appear+350
+                 (1, 1, 0, 2, -1, 3000.0),    # TapNote A3: pressed before the window
+                 (2, 10, 2, 4, -1, 4000.0),   # SlideRoot: no slide geometry
+                 (3, 1, 0, 5, -1, 5000.0),    # TapNote A6: never touched
+                 (4, 1, 0, 6, -1, 6000.0),    # TapNote A7: the game saw the push
+                 (5, 1, 0, 7, -1, 7000.0)]    # TapNote A8: the push reached the game late
+        for index, cls, judge_type, button, area, appear in notes:
+            add(tick=int((appear + 500) * 10_000), kind=aq.NOTE_JUDGE, player=0, protocol=judge_type,
+                a=index, b=cls, c=button, d=area, e=aq.TOO_LATE, f=-1, h=aq.i2f_bits(appear))
+            add(tick=int((appear + 500) * 10_000) + 1, kind=aq.SCORE_RESULT, player=0, a=index, b=0,
+                c=0, d=aq.TOO_LATE, e=3, flags=aq.SR_FIRST_WRITE)
+        for ms, logical in ((6110.0, 6), (7250.0, 7)):
+            add(tick=int(ms * 10_000), kind=aq.IN_GAME, player=0, mask3=1 << logical)
+        touch = [aq.round_f32(f * classify.FRAME_MS + 50.0) for f in classify.JUDGE_FRAMES["Touch"]]
+        chart = {"schema_version": 1, "judge": {"judge_adjust_ms": 50.0, "param_table": {"Touch": touch}},
+                 "players": [{"player": 0, "judge_timing_frame": 1.0}]}
+        game = aq.GameTrace(header={"frequency": freq}, events=events, chart=chart)
+        for ev in events:
+            game.by_kind.setdefault(ev.kind, []).append(ev)
+        clock = aq.ChartClock(frequency=freq, pieces=[(0, 10 ** 12, 0, 0.0)])
+
+        def edge(logical, ms):
+            pub = joins.Publish(0, 1 << logical, 1, 0, 0, ms * 1_000_000, "frame")
+            return joins.Edge(0, 0, logical, joins.ON, pub, pub, True)
+
+        # 2360: inside Touch's window only with the +1 frame judge timing
+        # (2000 + 16.7 + 350); 2800: in the 150 ms before Tap's window opens
+        edges = {0: [edge(9, 2360.0), edge(2, 2800.0), edge(6, 6100.0), edge(7, 7210.0)]}
+        rows = {r["note"]: r for r in classify.misses(game, clock, edges)}
+        self.assertEqual({n: r["class"] for n, r in rows.items()},
+                         {0: "M-TRANSPORT", 1: "M-EARLY", 2: "M-UNMAPPED", 3: "M-NO-TOUCH",
+                          4: "M-TIMING", 5: "M-TIMING"})
+        self.assertEqual(rows[0]["window_ms"], "1916.7..2366.7")
+        self.assertEqual(rows[0]["window_source"], "chart")
+        self.assertEqual(rows[1]["window_ms"], "2916.7..3216.7")
+        self.assertEqual(rows[1]["window_source"], "built-in table")
+        without_clock = {r["note"]: r["class"] for r in classify.misses(game, None, edges)}
+        self.assertEqual(without_clock[0], "M-NO-CLOCK")
+        self.assertEqual(without_clock[2], "M-UNMAPPED")
+
+
 @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
 class SourceSelectionTests(unittest.TestCase):
     def test_algo_hash_finds_an_older_revision(self):
@@ -593,8 +646,8 @@ def _aquamai_session(folder, truth):
         f=-1, g=aq.i2f_bits(0.5), h=aq.i2f_bits(1000.0))
     add(tick=origin + 10_000_001, kind=aq.SCORE_RESULT, frame=60, player=0, a=0, b=0, c=7, d=7, e=3,
         flags=aq.SR_FIRST_WRITE)
-    add(tick=origin + 20_000_000, kind=aq.NOTE_JUDGE, frame=120, player=0, a=1, b=7, c=1, d=0, e=14,
-        f=-1, g=aq.i2f_bits(150.0), h=aq.i2f_bits(2000.0))
+    add(tick=origin + 20_000_000, kind=aq.NOTE_JUDGE, frame=120, player=0, protocol=3, a=1, b=7, c=1,
+        d=0, e=14, f=-1, g=aq.i2f_bits(150.0), h=aq.i2f_bits(2000.0))
     add(tick=origin + 20_000_001, kind=aq.SCORE_RESULT, frame=120, player=0, a=1, b=4, c=14, d=14, e=3,
         flags=aq.SR_FIRST_WRITE)
     for index in range(2):

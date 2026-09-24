@@ -192,11 +192,32 @@ def ghosts(seg, edge_list, states, mode1_join=None):
 
 
 TOUCH_GROUP_BASE = {0: 8, 1: 16, 2: 26, 3: 0, 4: 18}    # TouchSensorType -> first logical
+SLIDE_CLASSES = (10, 11)                                  # SlideRoot, SlideFan
+
+# NoteJudge.judgeParamTbl in frames, by EJudgeType (sdga NoteJudge.cs static
+# constructor); each entry is frames * 16.666666 + JudgeAdjustMs in ms. Only
+# used when chart.json has no param_table for the type.
+JUDGE_TYPES = ("Tap", "HoldOut", "SlideOut", "Touch", "ExTap", "Break")
+JUDGE_FRAMES = {
+    "Tap": (-9, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 9),
+    "HoldOut": (-9, -6, -5, -4, -3, -2, -1, 0, 1, 4, 8, 9, 10, 11, 14),
+    "SlideOut": (-36, -26, -22, -18, -14, -14, -14, 0, 14, 14, 14, 16, 22, 26, 36),
+    "Touch": (-9, -9, -9, -9, -9, -9, -9, 0, 9, 10.5, 12, 13, 14, 15, 18),
+    "ExTap": (-9, -9, -9, -9, -9, -9, -9, 0, 9, 9, 9, 9, 9, 9, 9),
+    "Break": (-9, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 9),
+}
+FRAME_MS = 16.666666
+EARLY_MS = 150.0       # an ON edge this long before the window opens is "early"
+LATE_MS = 50.0         # game input this long after the window closes still counts
 
 
 def note_zones(judge):
     """Logical zones a judged note listens to: A{button} for taps, holds and
-    slide starts; the touch area for touch notes (C: both halves)."""
+    star heads; the touch area for touch notes (C: both halves). A slide is
+    judged on its path's hit areas, which the chart dump does not carry, so it
+    maps to nothing (M-UNMAPPED) rather than to the star's button."""
+    if judge.b in SLIDE_CLASSES or judge.flags & aq.NJ_SLIDE:
+        return []
     area, button = judge.d, judge.c
     if area is None or area < 0:
         return [button] if 0 <= button < 8 else []
@@ -206,12 +227,46 @@ def note_zones(judge):
     return [base + button] if base is not None and 0 <= button < 8 else []
 
 
-def misses(game, clock, edges_by_player, window_ms=150.0):
+def judge_window(chart, judge):
+    """(first, last, source): the chart ms in which the game would have
+    judged this note. NoteBase.IsNoteCheckTimeStart and GetJudgeTiming compare
+    cur - Appear - judge_timing_frame * 16.666666 with judgeParamTbl[type][0]
+    and [14], whose entries include JudgeAdjustMs, so the critical centre is
+    Appear + 50 ms + the player's judge timing. None for SlideOut (the game
+    offsets it by another JudgeAdjustMs and judges it on the slide's tail)."""
+    type_index = judge.protocol
+    if not 0 <= type_index < len(JUDGE_TYPES) or JUDGE_TYPES[type_index] == "SlideOut":
+        return None
+    name = JUDGE_TYPES[type_index]
+    judge_info = (chart or {}).get("judge") or {}
+    table = (judge_info.get("param_table") or {}).get(name)
+    source = "chart"
+    if not table or len(table) != 15:
+        adjust = judge_info.get("judge_adjust_ms", 50.0)
+        table = [aq.round_f32(f * FRAME_MS + adjust) for f in JUDGE_FRAMES[name]]
+        source = "built-in table"
+    option = None
+    for p in (chart or {}).get("players") or []:
+        if p.get("player") == judge.player:
+            option = p.get("judge_timing_frame")
+    if option is None:
+        option, source = 0.0, source + ", judge_timing_frame unknown (0)"
+    centre = aq.f32(judge.h) + option * FRAME_MS
+    return centre + table[0], centre + table[14], source
+
+
+def misses(game, clock, edges_by_player):
     """Every non-ghost first-write TooFast/TooLate (not track skip, not
-    forced) with what the firmware did on the note's zones around the
-    note's judge time: no touch at all (M-NO-TOUCH), touched but no game
-    input (M-TRANSPORT), or input the game judged outside the window
-    (M-TIMING)."""
+    forced) with what the firmware did on the note's zones against the
+    note's judge window (judge_window):
+    - M-TIMING: the game had input on the zones in the window (or up to
+      LATE_MS after it) and still judged a miss;
+    - M-TRANSPORT: the firmware touched in the window, the game saw nothing;
+    - M-EARLY: the firmware touched only in the EARLY_MS before the window
+      opened (pressed before the note could be judged, no new push after);
+    - M-NO-TOUCH: the firmware did not touch the zones around the window;
+    - M-UNMAPPED: no zone to check (slides, other notes, no NoteJudge);
+    - M-NO-CLOCK: no running FrameClock to place the window on the host clock."""
     out = []
     notes = joins.j1_notes(game)
     ingame = {}
@@ -224,30 +279,48 @@ def misses(game, clock, edges_by_player, window_ms=150.0):
         if first.flags & (aq.SR_TRACK_SKIP | aq.SR_FORCE):
             continue
         zs = note_zones(judge) if judge else []
-        appear = aq.f32(judge.h) if judge else None
+        window = judge_window(game.chart, judge) if zs else None
         row = {"player": player, "note": index, "timing": aq.TIMING_NAMES[first.d],
                "class_name": aq.NOTE_CLASSES.get(judge.b, str(judge.b)) if judge else None,
-               "zones": " ".join(zones.name(z) for z in zs), "chart_ms": appear}
-        fw_hit = game_hit = False
-        if appear is not None and clock and clock.pieces and zs:
-            lo = joins.chart_to_tick(clock, appear - window_ms)
-            hi = joins.chart_to_tick(clock, appear + window_ms)
-            lo_ns, hi_ns = game.ns(int(lo)), game.ns(int(hi))
+               "zones": " ".join(zones.name(z) for z in zs),
+               "chart_ms": aq.f32(judge.h) if judge else None,
+               "window_ms": f"{window[0]:.1f}..{window[1]:.1f}" if window else "",
+               "window_source": window[2] if window else ""}
+        fw_in = fw_early = game_hit = False
+        if window and clock and clock.pieces:
+            first_ms, last_ms, _ = window
+            to_ns = lambda ms: game.ns(int(joins.chart_to_tick(clock, ms)))
+            early_ns, open_ns, close_ns = to_ns(first_ms - EARLY_MS), to_ns(first_ms), to_ns(last_ms)
             for e in edges_by_player.get(player, []):
-                if e.kind == joins.ON and e.logical in zs and e.publish.host_ns is not None \
-                        and lo_ns <= e.publish.host_ns <= hi_ns:
-                    fw_hit = True
-                    break
+                if e.kind != joins.ON or e.logical not in zs or e.publish.host_ns is None:
+                    continue
+                if open_ns <= e.publish.host_ns <= close_ns:
+                    fw_in = True
+                elif early_ns <= e.publish.host_ns < open_ns:
+                    fw_early = True
+            lo = joins.chart_to_tick(clock, first_ms)
+            hi = joins.chart_to_tick(clock, last_ms + LATE_MS)
             mask = sum(1 << z for z in zs)
-            # Taps, holds and slide starts also take the physical button.
+            # Taps, holds and star heads also take the physical button.
             buttons = (1 << judge.c) if judge.d < 0 and 0 <= judge.c < 8 else 0
             for ev in ingame.get(player, []):
                 if lo <= ev.tick <= hi and (ev.mask3 & mask or ev.mask2 & buttons):
                     game_hit = True
                     break
-        row["firmware_touch"] = fw_hit
+        row["firmware_touch"] = fw_in
+        row["firmware_early"] = fw_early
         row["game_input"] = game_hit
-        row["class"] = ("M-TIMING" if game_hit else "M-TRANSPORT" if fw_hit else "M-NO-TOUCH") \
-            if zs else "M-UNMAPPED"
+        if not zs or window is None:
+            row["class"] = "M-UNMAPPED"
+        elif not (clock and clock.pieces):
+            row["class"] = "M-NO-CLOCK"     # no FrameClock: chart ms cannot be placed
+        elif game_hit:
+            row["class"] = "M-TIMING"
+        elif fw_in:
+            row["class"] = "M-TRANSPORT"
+        elif fw_early:
+            row["class"] = "M-EARLY"
+        else:
+            row["class"] = "M-NO-TOUCH"
         out.append(row)
     return out

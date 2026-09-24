@@ -166,10 +166,15 @@ interval pair alone.
   on the device and host clocks, and for ON edges the physical-onset bracket
   (J6: the last frame below max(3σ idle, 0.15·peak)).
 - AquaMai sessions: `notes.csv` (NoteJudge + first score write, ghost score
-  lists excluded) and `misses.csv` (Q1: `M-NO-TOUCH` the firmware never
-  touched the note's zones within ±150 ms, `M-TRANSPORT` it did but the game
-  saw no input, `M-TIMING` the game saw input and judged it outside the
-  window).
+  lists excluded) and `misses.csv` (Q1). Each miss is checked against the
+  note's judge window: `Appear + judge_timing_frame·16.67 ms +
+  judgeParamTbl[JudgeType][0..14]` (chart.json `param_table`, which includes
+  `JudgeAdjustMs`; a built-in copy of the game's table when it is missing).
+  `M-TIMING` the game had input on the zones in the window (or up to 50 ms
+  after it), `M-TRANSPORT` the firmware touched in the window and the game
+  saw nothing, `M-EARLY` the firmware touched only in the 150 ms before the
+  window opened, `M-NO-TOUCH` it did not touch, `M-UNMAPPED` slides (no hit
+  area geometry yet) and notes without a zone, `M-NO-CLOCK` no FrameClock.
 - In the HTML: link health (Q8: resets, stale releases, config changes,
   PUBLISH reasons, game_path, STATUS counters), PSoC frame interval histogram
   and first touches after a slow-scan gap (Q6), the MI_05 mode-1 join (J-MI05:
@@ -207,6 +212,7 @@ pin:
   FW_GIT_HASH revision after a header-only commit, and stale-timeout variants;
 - zone deltas in the firmware's units, and a marginal B touch;
 - an rx stamp glitch after the µs counter wrapped;
+- the miss window per note type;
 
 ## Not yet
 
