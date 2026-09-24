@@ -94,6 +94,11 @@ class TraceFormatError(ValueError):
     pass
 
 
+class UnsupportedFormatError(TraceFormatError):
+    """A well-formed report or file of a format version this tool does not
+    read: decoding it with version-1 offsets would give wrong values silently."""
+
+
 def u16(buf, off):
     return buf[off] | buf[off + 1] << 8
 
@@ -232,13 +237,16 @@ def _decode_fields(kind, b):
 
 def decode_report(buf, host_ns=0, source=0):
     """A mode-2 report, or None for anything else (mode 1 included). Raises
-    TraceFormatError for a mode-2 report that breaks the fixed header."""
+    TraceFormatError for a mode-2 report that breaks the fixed header and
+    UnsupportedFormatError for another trace_format (byte 6)."""
     if report_mode(buf) != MODE_TRACE:
         return None
     if len(buf) < REPORT_SIZE:
         raise TraceFormatError(f"mode-2 report of {len(buf)} bytes")
     if buf[1] != FAMILY_VERSION or buf[5] != 0 or buf[7] != 0:
         raise TraceFormatError(f"mode-2 report header {bytes(buf[:8]).hex()} breaks the byte 1/5/7 rules")
+    if buf[6] != TRACE_FORMAT:
+        raise UnsupportedFormatError(f"trace_format {buf[6]} (this tool reads {TRACE_FORMAT})")
     kind = buf[3]
     return TraceReport(kind=kind, trace_seq=buf[4], trace_format=buf[6], frame_seq=u32(buf, 8),
                        send_us=u32(buf, 12), fields=_decode_fields(kind, buf),
@@ -368,12 +376,16 @@ class Capture:
     mode1: dict = field(default_factory=dict)     # source -> [Mode1Report]
     game: object = None                           # aquamai.GameTrace
     problems: list = field(default_factory=list)
+    unsupported: dict = field(default_factory=dict)   # description -> reports
 
     def add_report(self, buf, host_ns, source=0):
         mode = report_mode(buf)
         if mode == MODE_TRACE:
             try:
                 report = decode_report(buf, host_ns, source)
+            except UnsupportedFormatError as exc:
+                self.unsupported[str(exc)] = self.unsupported.get(str(exc), 0) + 1
+                return
             except TraceFormatError as exc:
                 self.problems.append(str(exc))
                 return
@@ -405,6 +417,9 @@ def read_bench_capture(path):
         raise TraceFormatError(f"{path}: not a MAITRC01 bench capture")
     (header_len,) = struct.unpack_from("<I", data, 8)
     header = json.loads(data[12:12 + header_len].decode("utf-8"))
+    if header.get("format") != 1:
+        raise UnsupportedFormatError(f"{path}: bench capture format {header.get('format')!r} "
+                                     "(this tool reads 1)")
     capture = Capture(origin="bench", path=str(path), header=header)
     offset = 12 + header_len
     end = len(data)

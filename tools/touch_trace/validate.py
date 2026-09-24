@@ -1,5 +1,7 @@
 """Trace validation (spec 5.3). Analysis refuses a failing trace unless forced.
 
+0. Format: a mode-2 report of another trace_format fails the capture (its
+   offsets are not this tool's).
 1. Transport integrity: trace_seq / frame_seq gaps, RECORDS_LOST, the STATUS
    loss counters, incomplete records, recorder drops.
 2. Replay exactness: every replayed frame's bits and every checkpoint equal;
@@ -115,6 +117,10 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None,
              fma=replay.DEFAULT_FMA, detail=False, engine_cache=None):
     result = Validation(capture=capture)
     cache = engine_cache if engine_cache is not None else {}
+    if capture.unsupported:
+        total = sum(capture.unsupported.values())
+        result.add("format", FAIL, f"{total} mode-2 reports this tool cannot read: "
+                   + "; ".join(f"{what} x{n}" for what, n in capture.unsupported.items()))
     if capture.problems:
         result.add("decode", WARN, f"{len(capture.problems)} problems, first: {capture.problems[0]}")
     segments = tio.segments(capture)

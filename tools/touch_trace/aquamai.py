@@ -22,6 +22,7 @@ import struct
 from . import trace_io as tio
 
 MAGIC = b"AQMITR01"
+SCHEMA_VERSION = 1
 HEADER = struct.Struct("<8sIIqqqIIIqI")          # 64 bytes
 RECORD = struct.Struct("<qq4Qi9iiH6B")           # 100 bytes
 assert HEADER.size == 64 and RECORD.size == 100
@@ -148,6 +149,11 @@ def load(folder):
     metadata = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     chart_blob = _read_maybe_gz(folder, "chart.json")
     chart = json.loads(chart_blob.decode("utf-8")) if chart_blob else None
+    # The record layout, the kind numbers and the chart keys are schema 1's.
+    for name, doc in (("metadata.json", metadata if meta_path.exists() else None), ("chart.json", chart)):
+        if doc is not None and doc.get("schema_version") != SCHEMA_VERSION:
+            raise tio.UnsupportedFormatError(f"{folder}: {name} schema_version "
+                                             f"{doc.get('schema_version')!r} (this tool reads {SCHEMA_VERSION})")
 
     capture = tio.Capture(origin="aquamai", path=str(folder), header=header)
     events = []

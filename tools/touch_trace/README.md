@@ -130,6 +130,7 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
 |---|---|---|
 | transport | | trace_seq gaps, RECORDS_LOST, orphan FRAME halves, incomplete checkpoints, STATUS loss counters rising |
 | algorithm source | the source cannot be read | the identity cannot vouch for the source |
+| format | a mode-2 report of another `trace_format` (a bench file of another `format` or an AquaMai export of another `schema_version` is refused when read) | |
 | constants | CFG_CONST records of one boot disagree | no CFG_CONST record (the header's values are used). A header that differs from CFG_CONST is a note: the replay uses the recorded values |
 | replay | any replayed frame's bits or any checkpoint differs; the first divergence names frame, zone and field | nothing replayable |
 | clock | | too few reports; SOF disagrees by more than 200 ppm |
@@ -213,6 +214,7 @@ pin:
 - zone deltas in the firmware's units, and a marginal B touch;
 - an rx stamp glitch after the µs counter wrapped;
 - the miss window per note type;
+- refusing other format versions.
 
 ## Not yet
 

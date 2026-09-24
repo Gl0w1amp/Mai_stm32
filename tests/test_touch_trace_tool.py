@@ -83,6 +83,34 @@ class WireFormatTests(unittest.TestCase):
             bad[5] = 2
             tio.decode_report(bytes(bad))
 
+    def test_other_format_versions_are_refused(self):
+        """trace_format 2 would be decoded with format-1 offsets and no
+        message: it fails validation instead. So do a bench file or an AquaMai
+        export of another version."""
+        newer = bytearray(tio.encode_report(tio.STATUS, 0, 1, 2, tio.body_status()))
+        newer[6] = 2
+        with self.assertRaises(tio.UnsupportedFormatError):
+            tio.decode_report(bytes(newer))
+        cap = tio.Capture(origin="bench", path="t", header={})
+        cap.add_report(bytes(newer), 1)
+        cap.add_report(tio.encode_report(tio.STATUS, 1, 1, 3, tio.body_status()), 2)
+        self.assertEqual(cap.unsupported, {"trace_format 2 (this tool reads 1)": 1})
+        self.assertEqual(len(cap.reports[0]), 1)
+        v = val.validate(cap)
+        self.assertFalse(v.passed)
+        self.assertEqual([c.status for c in v.checks if c.name == "format"], [val.FAIL])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.mtrc.gz"
+            tio.write_bench_capture(path, {"format": 2}, [])
+            with self.assertRaises(tio.UnsupportedFormatError):
+                tio.read_bench_capture(path)
+            for name, chart, meta in (("meta", None, {"schema_version": 2}),
+                                      ("chart", {"schema_version": 2}, {"schema_version": 1})):
+                folder = Path(tmp) / name
+                aq.write(folder, {"frequency": 10_000_000}, [], chart=chart, metadata=meta)
+                with self.assertRaises(tio.UnsupportedFormatError):
+                    aq.load(folder)
+
     def test_mode1_reports_are_not_trace_reports(self):
         m1 = tio.encode_mode1(3, 1, list(range(17)), 1234, 0b101, 99)
         self.assertIsNone(tio.decode_report(m1))
