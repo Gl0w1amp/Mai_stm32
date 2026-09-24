@@ -196,11 +196,20 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None,
             status = PASS
             if sof.get("diff_ppm") is not None and abs(sof["diff_ppm"]) > 200:
                 status = WARN
+            # A report reaches the host within a USB frame or two of send_us:
+            # a median residual of several ms means the fit misplaces reports.
+            if s["residual_us"]["p50"] > 3000:
+                status = WARN
+            steps = s.get("steps") or []
             result.add("clock", status,
                        f"drift {s['drift_ppm']} ppm ({s['method']}), residual p1/p50/p99 "
                        f"{s['residual_us']['p1']}/{s['residual_us']['p50']}/{s['residual_us']['p99']} us"
                        + (f", SOF {sof.get('diff_ppm')} ppm over {sof.get('samples')} samples"
-                          if "diff_ppm" in sof else ""), scope)
+                          if "diff_ppm" in sof else "")
+                       + (f", {len(steps)} device clock step(s) of "
+                          + "/".join(f"{st['jump_us'] / 1000:.1f}" for st in steps)
+                          + " ms (lost ms ticks, e.g. a settings flash write)" if steps else ""),
+                       scope)
     if len({s.segment.source for s in result.segments}) < len(result.segments):
         result.add("boots", WARN if len(result.segments) > 1 else PASS,
                    f"{len(result.segments)} boot segments: the clock fit and replay are split there")

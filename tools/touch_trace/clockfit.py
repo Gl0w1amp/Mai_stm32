@@ -12,6 +12,14 @@ If the envelope bends by more than 0.3 ms across 30 s windows (thermal HSI
 drift), the fit is redone piecewise per 30 s window. Two independent checks:
 a 0.5 %-quantile line through binned residuals, and the USB frame number
 (send_fn) sampled at submit, which runs on the host controller's clock.
+
+The device clock can also step. Its µs are the HAL ms tick * 1000 + TIM2, and
+a CPU stall longer than a millisecond loses the ticks of the stall: on the
+bench board every settings flash write (0x06 threshold, 0x08 sheet) set the
+device clock back by about 20 ms while its rate stayed the same. A single line
+then misplaces everything by up to that much, so the fit is split where the
+envelope jumps by more than STEP_US (find_steps) and each piece gets its own
+line.
 """
 from __future__ import annotations
 
@@ -20,6 +28,12 @@ from dataclasses import dataclass, field
 WINDOW_US = 30_000_000
 CURVATURE_LIMIT_US = 300.0
 NS_PER_US = 1000.0
+# A jump of the envelope larger than this between neighbouring bins is a
+# device clock step. Normal drift moves it by well under 1 ms per second, and
+# the host's 1 ms USB frames quantise it by 1 ms.
+STEP_US = 5000.0
+STEP_BIN_US = 500_000
+STEP_MAX_DRIFT = 0.002          # 2000 ppm, above anything HSI16 does
 
 
 def quantile(values, q):
@@ -78,6 +92,7 @@ class ClockFit:
     curvature_us: float = 0.0
     quantile_slope_ppm: float | None = None
     sof: dict | None = None
+    steps: list = field(default_factory=list)    # (s_rel where it applies, host-device jump µs)
 
     @property
     def drift_ppm(self):
@@ -112,6 +127,9 @@ class ClockFit:
                "curvature_us": round(self.curvature_us, 1)}
         if self.quantile_slope_ppm is not None:
             out["quantile_slope_diff_ppm"] = round(self.quantile_slope_ppm, 2)
+        if self.steps:
+            out["steps"] = [{"device_s": round(at / 1e6, 3), "jump_us": round(jump)}
+                            for at, jump in self.steps]
         if self.sof:
             out["sof"] = self.sof
         return out
@@ -130,6 +148,9 @@ def fit(samples, fn_samples=()):
     line = envelope_line(rel)
     a, b = line
     result = ClockFit(n=len(rel), s0=s0, h0=h0, a=a, b=b)
+    steps = find_steps(rel)
+    if steps:
+        return _fit_steps(result, rel, steps, fn_samples)
     residuals = [h - (a + b * s) for s, h in rel]
     windows = {}
     for (s, _), r in zip(rel, residuals):
@@ -160,6 +181,70 @@ def fit(samples, fn_samples=()):
     return result
 
 
+def find_steps(rel):
+    """[(s_rel, jump_us)] where the device clock stepped against the host.
+
+    Per STEP_BIN_US bin the floor of host µs - device µs is taken; a change
+    between neighbouring bins beyond STEP_US plus what the worst drift allows
+    over their distance is a step. The split goes after the last sample of the
+    two bins still at the old level (a lost-tick step raises the floor, so no
+    later sample can sit below the midpoint; a late read before the step
+    cannot move the split)."""
+    floors = {}
+    for s, h in rel:
+        k = s // STEP_BIN_US
+        v = h / NS_PER_US - s
+        if k not in floors or v < floors[k]:
+            floors[k] = v
+    keys = sorted(floors)
+    steps = []
+    for k0, k1 in zip(keys, keys[1:]):
+        jump = floors[k1] - floors[k0]
+        if abs(jump) <= STEP_US + STEP_MAX_DRIFT * (k1 - k0) * STEP_BIN_US:
+            continue
+        mid = floors[k0] + jump / 2.0
+        lo, hi = k0 * STEP_BIN_US, (k1 + 1) * STEP_BIN_US
+        window = sorted((s, h / NS_PER_US - s) for s, h in rel if lo <= s < hi)
+        if jump > 0:
+            old = [i for i, (_, v) in enumerate(window) if v < mid]
+            at = window[old[-1] + 1][0] if old and old[-1] + 1 < len(window) else k1 * STEP_BIN_US
+        else:
+            at = next((s for s, v in window if v < mid), k1 * STEP_BIN_US)
+        steps.append((at, jump))
+    return steps
+
+
+def _fit_steps(result, rel, steps, fn_samples):
+    """One envelope line per piece between clock steps."""
+    bounds = [0] + [at for at, _ in steps] + [float("inf")]
+    for lo, hi in zip(bounds, bounds[1:]):
+        pts = [p for p in rel if lo <= p[0] < hi]
+        if not pts:
+            continue
+        piece = envelope_line(pts) if len({x for x, _ in pts}) >= 2 else None
+        if piece is None:
+            pb = result.b
+            pa = min(h - pb * s for s, h in pts)
+        else:
+            pa, pb = piece
+        result.pieces.append((lo, hi, pa, pb))
+    result.method = "steps"
+    result.steps = steps
+    residuals = [h - (lambda ab: ab[0] + ab[1] * s)(result._line(s)) for s, h in rel]
+    ordered = sorted(residuals)
+    result.residual_us = {"p1": quantile(ordered, 0.01) / NS_PER_US,
+                          "p50": quantile(ordered, 0.5) / NS_PER_US,
+                          "p99": quantile(ordered, 0.99) / NS_PER_US,
+                          "max": ordered[-1] / NS_PER_US}
+    # The global slope spans the steps; the longest piece's slope is the drift.
+    longest = max(result.pieces, key=lambda p: min(p[1], max(s for s, _ in rel)) - p[0])
+    result.b = longest[3]
+    result.quantile_slope_ppm = _quantile_slope_check(rel, residuals, result.b)
+    if fn_samples:
+        result.sof = sof_check(fn_samples, result.b, [result.s0 + at for at, _ in steps])
+    return result
+
+
 def _quantile_slope_check(rel, residuals, b, bins=20, q=0.005):
     """Slope of the 0.5 % residual quantile across the span, in ppm of b: near
     0 when the envelope line is not dragged by a few early outliers."""
@@ -180,10 +265,13 @@ def _quantile_slope_check(rel, residuals, b, bins=20, q=0.005):
     return slope / b * 1e6
 
 
-def sof_check(fn_samples, b):
+def sof_check(fn_samples, b, splits=()):
     """USB frame numbers (1 ms, 11 bits) against device µs. Only samples with
     LCK set and no missed SOF (LSOF == 0) count. The slope in device µs per
-    USB ms must agree with 1e6 / b, the device µs per host ms of the fit."""
+    USB ms must agree with 1e6 / b, the device µs per host ms of the fit.
+    splits: absolute device µs where the device clock stepped; the slope is
+    then pooled from within the pieces, since a step moves the device µs but
+    not the USB frame count."""
     good = [(int(s), fn & 0x7FF) for s, fn in fn_samples if fn & 0x2000 and not fn & 0x1800]
     if len(good) < 10:
         return {"samples": len(good), "status": "too few LCK=1, LSOF=0 samples"}
@@ -193,13 +281,18 @@ def sof_check(fn_samples, b):
         predicted = unwrapped[-1] + (s - s_prev) / 1000.0
         k = round((predicted - fn) / 2048.0)
         unwrapped.append(fn + 2048 * k)
-    xs = unwrapped
-    ys = [s for s, _ in good]
-    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-    sxx = sum((x - mx) ** 2 for x in xs)
+    pieces = {}
+    for (s, _), x in zip(good, unwrapped):
+        pieces.setdefault(sum(1 for at in splits if s >= at), []).append((x, s))
+    sxy = sxx = 0.0
+    for pts in pieces.values():
+        mx = sum(x for x, _ in pts) / len(pts)
+        my = sum(y for _, y in pts) / len(pts)
+        sxx += sum((x - mx) ** 2 for x, _ in pts)
+        sxy += sum((x - mx) * (y - my) for x, y in pts)
     if sxx == 0:
         return {"samples": len(good), "status": "no span"}
-    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx     # device µs per USB ms
+    slope = sxy / sxx     # device µs per USB ms
     expected = 1e6 / b
     return {"samples": len(good), "device_us_per_usb_ms": round(slope, 4),
             "diff_ppm": round((slope / expected - 1.0) * 1e6, 1)}

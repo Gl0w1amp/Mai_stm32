@@ -498,6 +498,54 @@ class LongUptimeTests(unittest.TestCase):
         self.assertEqual(classify.frame_intervals(seg)[1], 1)
 
 
+class ClockStepTests(unittest.TestCase):
+    """The device µs are the HAL ms tick * 1000 + TIM2. On the bench board a
+    settings flash write (0x06) stalled the CPU and set the device clock back
+    by about 20 ms each time, at an unchanged rate: one line through such a
+    capture put residuals at p50 10.7 ms and the SOF check off by 1700 ppm."""
+
+    DRIFT = 750e-6
+
+    def samples(self, steps=(), gap=None, seconds=30.0, seed=7):
+        import random
+        rng = random.Random(seed)
+        out, fns = [], []
+        t_us = 0.0
+        while t_us < seconds * 1e6:
+            t_us += 5000 + rng.randrange(-300, 300)
+            if gap and gap[0] <= t_us < gap[1]:
+                continue
+            lost = sum(size for at, size in steps if t_us >= at)
+            device = int(t_us * (1 - self.DRIFT)) - lost + 1_000_000
+            host_ms = int(t_us // 1000) + 1 + rng.choice((0, 0, 0, 1))  # next USB frame, sometimes one later
+            host_ns = 5_000_000_000 + host_ms * 1_000_000 + rng.randrange(0, 300_000)
+            out.append((device, host_ns))
+            fns.append((device, 0x2000 | (int(t_us // 1000) & 0x7FF)))
+        return out, fns
+
+    def test_steps_are_found_and_fitted_piecewise(self):
+        samples, fns = self.samples(steps=((10e6, 20_000), (22e6, 21_000)))
+        fit = clockfit.fit(samples, fns)
+        self.assertEqual(fit.method, "steps")
+        self.assertEqual([round(j / 1000) for _, j in fit.steps], [20, 21])
+        for (at, _), want in zip(fit.steps, (10e6, 22e6)):
+            self.assertLess(abs(fit.s0 + at - (want * (1 - self.DRIFT) + 1_000_000)), 20_000)
+        self.assertLess(fit.residual_us["p99"], 3000)
+        self.assertLess(abs(fit.drift_ppm - self.DRIFT * 1e6 / (1 - self.DRIFT)), 30)
+        self.assertLess(abs(fit.sof["diff_ppm"]), 50)
+        # host time maps back to the right device time on both sides of a step
+        for device, host_ns in samples[::200]:
+            self.assertLess(abs(fit.to_host_ns(device) - host_ns), 3_000_000)
+
+    def test_no_step_without_one(self):
+        for gap in (None, (8e6, 9.5e6)):        # a lease lapse leaves a gap, not a step
+            samples, fns = self.samples(gap=gap)
+            fit = clockfit.fit(samples, fns)
+            self.assertEqual(fit.steps, [])
+            self.assertNotEqual(fit.method, "steps")
+            self.assertLess(fit.residual_us["p99"], 3000)
+
+
 @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
 class MarginalGhostTests(unittest.TestCase):
     def test_marginal_b_touch_is_seen_in_firmware_units(self):

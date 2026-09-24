@@ -293,7 +293,10 @@ approximate after it.
 `rx_us`, `send_us` and PUBLISH times are device microseconds: the HAL tick times
 1000 plus TIM2's count (TIM2 is the 1 MHz timebase). They wrap every 71.6
 minutes. The clock is the HSI16 RC oscillator: fit offset and slope per
-`boot_id`, against the host's receive times. A stamp taken by the UART4
+`boot_id`, against the host's receive times. A CPU stall of more than a
+millisecond loses HAL ticks, so the device clock steps back by the stall: on
+the bench board each settings flash write (`0x06`, `0x08`) cost about 21 ms,
+so the fit must also split at such steps. A stamp taken by the UART4
 interrupt while the tick interrupt has cleared its flag but not yet counted is
 1000 us early; correct isolated -1000 us steps. The frame number in FRAME_B
 bytes 62..63 gives a second clock (the host's USB frames) where bit 13 is set

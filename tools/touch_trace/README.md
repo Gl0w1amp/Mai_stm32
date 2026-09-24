@@ -133,7 +133,7 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
 | format | a mode-2 report of another `trace_format` (a bench file of another `format` or an AquaMai export of another `schema_version` is refused when read) | |
 | constants | CFG_CONST records of one boot disagree | no CFG_CONST record (the header's values are used). A header that differs from CFG_CONST is a note: the replay uses the recorded values |
 | replay | any replayed frame's bits or any checkpoint differs; the first divergence names frame, zone and field | nothing replayable |
-| clock | | too few reports; SOF disagrees by more than 200 ppm |
+| clock | | too few reports; SOF disagrees by more than 200 ppm; median residual above 3 ms |
 | hooks, recorder, frameclock (AquaMai) | | a hook missing or failing, capture buffer full, a FrameClock recompute outside max(2 ULP, 2 µs) |
 
 ## Clock fit
@@ -144,7 +144,12 @@ exact minimiser of the total residual. The report gives drift (ppm), residual
 p1/p50/p99 (the USB + host latency distribution), a piecewise refit when the
 envelope bends by more than 0.3 ms across 30 s windows, a 0.5 %-quantile slope
 cross-check and the USB frame-number check (FRAME_B `send_fn`, LCK = 1 and
-LSOF = 0 only). `rx_us` stamps taken inside the HAL tick update window
+LSOF = 0 only). The device clock can also step back: a CPU stall loses the HAL
+ms ticks of the stall, and on the bench board every settings flash write
+(`0x06`, `0x08`) cost about 21 ms. Where the envelope's floor jumps by more
+than 5 ms between 0.5 s bins (more than drift can explain) the fit splits and
+fits each piece on its own (method `steps`); the SOF check then pools the
+slope within the pieces. `rx_us` stamps taken inside the HAL tick update window
 (1000 µs early) are corrected where they show as an isolated −1000/+1000 pair
 and the stamp's TIM2 counter part is below 100. Stamps are
 `(ms·1000 + CNT) mod 2^32`, so after 71.6 min of uptime the counter part is
