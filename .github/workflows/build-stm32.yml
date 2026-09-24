@@ -337,7 +337,13 @@ jobs:
         
         echo "Building firmware..."
         make all -j$(nproc) ${MAKE_ARGS}
-        
+
+        # S1 (docs/touch-trace.md, "Replay identity"): the offline touch trace
+        # replay rounds the baseline update the fused-baseline way (vmul
+        # raw*0.2f, vfma += baseline*0.8f). Fail the build if this toolchain
+        # rounds it otherwise, instead of shipping an image no replay matches.
+        python3 ../scripts/check_fma_operands.py Curva_G431_Mai.elf
+
         # --- Post-Build: Patch Firmware ---
         echo "Patching firmware..."
         python3 ../scripts/patch_firmware.py "Curva_G431_Mai.bin" "$PATCHED_BIN"

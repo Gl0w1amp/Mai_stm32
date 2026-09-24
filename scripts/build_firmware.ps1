@@ -152,12 +152,21 @@ if ($SimTouch) {
 $OutputBin = Join-Path $BuildDir $PatchName
 
 $Py = Get-Command "py.exe" -ErrorAction SilentlyContinue
-if ($Py -ne $null) {
-    Invoke-Checked $Py.Source @((Join-Path $PSScriptRoot "patch_firmware.py"), $InputBin, $OutputBin) $RepoRoot
-} else {
-    $Python = Get-Command "python.exe" -ErrorAction Stop
-    Invoke-Checked $Python.Source @((Join-Path $PSScriptRoot "patch_firmware.py"), $InputBin, $OutputBin) $RepoRoot
+if ($Py -eq $null) {
+    $Py = Get-Command "python.exe" -ErrorAction Stop
 }
+
+# S1 (docs/touch-trace.md, "Replay identity"): the offline touch trace replay
+# rounds the baseline update the fused-baseline way; refuse to patch an image
+# that rounds it otherwise, as the CI build does.
+Invoke-Checked $Py.Source @(
+    (Join-Path $PSScriptRoot "check_fma_operands.py"),
+    "--objdump", (Join-Path $ToolBin "arm-none-eabi-objdump.exe"),
+    "--nm", (Join-Path $ToolBin "arm-none-eabi-nm.exe"),
+    (Join-Path $BuildDir "Curva_G431_Mai.elf")
+) $RepoRoot
+
+Invoke-Checked $Py.Source @((Join-Path $PSScriptRoot "patch_firmware.py"), $InputBin, $OutputBin) $RepoRoot
 
 Write-Host "Built firmware: $OutputBin"
 

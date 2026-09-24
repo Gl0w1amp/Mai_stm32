@@ -80,6 +80,7 @@ scripts/*
 !scripts/verify_firmware.py
 !scripts/build_firmware.ps1
 !scripts/touch_hid_monitor.py
+!scripts/check_fma_operands.py
 
 # Generated
 artifacts/

@@ -270,6 +270,30 @@ interrupt while the tick interrupt has cleared its flag but not yet counted is
 bytes 62..63 gives a second clock (the host's USB frames) where bit 13 is set
 and bits 11-12 are clear.
 
+## Replay identity
+
+A replay reproduces the firmware's bits only with the same algorithm source,
+the same constants and the same rounding. CFG_ID names the source
+(`FW_ALGO_HASH`, git hash, CRC) and CFG_CONST the constants.
+
+The rounding comes from the compiler. The baseline update in `capsense_core.c`,
+`(capsense_baseline[channel] * 0.8f) + (raw * 0.2f)`, is contracted by GCC
+(`-std=gnu18`) into `vmul` raw x 0.2f (rounded), then `vfma` adding baseline x
+0.8f with one rounding, then `vcvt.u32`: "fused-baseline". Fusing the other
+product, or neither, stores a different u16 for some inputs, and that
+difference feeds every later decision. A host build of `capsense_core.c`
+rounds both products separately, so the offline replay emulates
+fused-baseline (`tools/touch_trace`).
+
+`scripts/check_fma_operands.py` (S1) makes sure the image really does that. It
+follows the registers in the disassembly, from the literal-pool loads of
+`capsense_baseline`, `Touch` and the two constants, to the `vcvt.u32` stored
+back into the baseline. The CI build and `scripts/build_firmware.ps1` run it on
+every image and fail when an update is anything but fused-baseline. The host
+fixture's replay (`tests/test_touch_trace.py`) runs the host's arithmetic on
+both sides: it proves the trace carries everything the algorithm reads, not the
+image's rounding.
+
 ## Bench capture: `touch_hid_monitor.py --trace`
 
 ```powershell
@@ -320,5 +344,6 @@ UsbTx_Task one or two per trace report, at the end of its pass. Building with
 - `Core/Src/capsense_core.c` (epochs, `capsense_trace_export_state()`),
   `capsense_uart.c` (receive stamp, latch at the take), `capsense_sim.c`,
   `input_snapshot.c`, `app_freertos.c` (the two hooks after the publishes).
-- `tests/test_touch_trace.py`: see [Runtime recovery, host
-  tests](runtime-recovery.md#host-tests).
+- `scripts/check_fma_operands.py`: S1, see [Replay identity](#replay-identity).
+- `tests/test_touch_trace.py`, `tests/test_check_fma_operands.py`: see [Runtime
+  recovery, host tests](runtime-recovery.md#host-tests).

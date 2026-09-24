@@ -13,7 +13,12 @@ the firmware, and compares it:
   pass;
 - the trace itself against the ground truth (raw frames, bits, config,
   checkpoint state) and, in the fixture, by replaying it through the real
-  capsense_check().
+  capsense_check(). Ground truth and replay both use the host's arithmetic,
+  which rounds the baseline update's two products separately where the ARM
+  image fuses one (vfma), so the replay proves the trace carries everything
+  the algorithm reads, not the image's rounding. That is S1
+  (scripts/check_fma_operands.py, tests/test_check_fma_operands.py) together
+  with the offline tool's fused-baseline emulation and a bench capture.
 tests/native/touch_trace_capture_test.c covers the capture side (ISR stamp,
 take-lock latch, simulator stamp).
 
