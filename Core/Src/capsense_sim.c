@@ -11,11 +11,19 @@
 
 #define CAPSENSE_SIMULATED_START_DELAY_MS 1000u
 #define CAPSENSE_SIMULATED_REAL_LINK_HOLD_MS 250u
-/* 5 ms stresses the USB pipeline. A bench check that needs the PSoC's own
- * rate (a frame every 30 ms, docs/touch-trace.md) overrides it:
- * scripts/build_firmware.ps1 -SimTouch -SimFrameIntervalMs 30. */
+/* 5 ms: 200 frames per second. The PSoC scans continuously, as fast as its
+ * UART carries a frame (about 317 per second); a bench check of the touch
+ * trace at that rate overrides it:
+ * scripts/build_firmware.ps1 -SimTouch -SimFrameIntervalMs 3. */
 #ifndef CAPSENSE_SIMULATED_FRAME_INTERVAL_MS
 #define CAPSENSE_SIMULATED_FRAME_INTERVAL_MS 5u
+#endif
+/* Low bits cleared in every generated value. A PSoC channel scanned at 12 bits
+ * arrives shifted left by 4 (resolution_zoom_map in the PSoC firmware), which
+ * is what the trace's one-report frames pack best:
+ * scripts/build_firmware.ps1 -SimTouch -SimRawZeroBits 4. */
+#ifndef CAPSENSE_SIMULATED_RAW_ZERO_BITS
+#define CAPSENSE_SIMULATED_RAW_ZERO_BITS 0u
 #endif
 #define CAPSENSE_SIMULATED_BASELINE 1800u
 #define CAPSENSE_SIMULATED_WAVE_DELTA 120u
@@ -153,6 +161,12 @@ static void capsense_sim_generate_frame(const capsense_sim_context_t *ctx,
 				(uint16_t)(CAPSENSE_SIMULATED_EDGE_DELTA +
 						capsense_sim_next_noise(120u)));
 	}
+#if CAPSENSE_SIMULATED_RAW_ZERO_BITS > 0u
+	for (uint8_t channel = 0u; channel < CAPSENSE_CHANNEL_COUNT; channel++) {
+		ctx->rx_touch->channel_raw[channel] &=
+				(uint16_t)~((1u << CAPSENSE_SIMULATED_RAW_ZERO_BITS) - 1u);
+	}
+#endif
 }
 #endif
 

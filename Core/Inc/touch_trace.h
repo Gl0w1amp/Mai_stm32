@@ -55,6 +55,8 @@ typedef struct {
 	uint16_t stale_drop_count;
 	uint16_t touch_abort_count;
 	uint16_t dropped_frames;
+	uint16_t missed_collections;	/* SOF-placed passes, usb_reporter_pass_begin */
+	uint8_t pass_flags;		/* bit0 SOF-placed pass, bits 1-2 position */
 } touch_trace_usb_counters_t;
 
 /* Capture state kept by the capsense modules for the trace. */
@@ -77,6 +79,10 @@ void touch_trace_lease_stop(void);
  * one. They are the only producers of the trace ring. */
 void touch_trace_on_frame(void);
 void touch_trace_on_nonframe_publish(uint8_t reason);
+
+/* UsbTx_Task, every pass: the game_path bits now. A change makes a STATUS
+ * due, so a trace of one-report frames (which carry none) still shows it. */
+void touch_trace_note_game_path(uint8_t game_path);
 
 /* UsbTx_Task: reports waiting; the next report to send (NULL: none), stamped
  * with the uncommitted trace_seq and the send time; commit after the submit

@@ -174,10 +174,24 @@ def u32(b, o):
     return struct.unpack_from("<I", b, o)[0]
 
 
+def unpack12(body):
+    """The 34 12-bit fields of a FRAME_P, in channel order."""
+    fields = []
+    for k in range(17):
+        b0, b1, b2 = body[3 * k:3 * k + 3]
+        fields += [b0 | ((b1 & 0x0F) << 8), (b1 >> 4) | (b2 << 4)]
+    return fields
+
+
 def decode(r):
     """One mode-2 report, per docs/touch-trace.md."""
-    rec = {"kind": r[3], "trace_seq": r[4], "frame_seq": u32(r, 8), "send_us": u32(r, 12), "raw": r}
     k = r[3]
+    if k & 0x80:
+        # FRAME_P: no frame_seq/send_us header; assemble() expands it.
+        return {"kind": k, "compact": True, "trace_seq": r[4], "seq8": r[5], "snap_step": r[6],
+                "rx_step": u16(r, 7), "bits4": r[9:13], "delta": bool(k & 0x40), "shift": (k >> 3) & 7,
+                "fields": unpack12(r[13:64]), "raw": r}
+    rec = {"kind": r[3], "trace_seq": r[4], "frame_seq": u32(r, 8), "send_us": u32(r, 12), "raw": r}
     if k == 0x10:
         rec["phys"] = r[16:64]
     elif k == 0x11:
@@ -205,26 +219,64 @@ def decode(r):
                    suppressed=u16(r, 34), mi05_stale=u16(r, 36), mi05_abort=u16(r, 38), mi05_dropped=u16(r, 40),
                    boot_id=u32(r, 42), last_touch_seq=u32(r, 46), reset_epoch=r[50], stale_epoch=r[51],
                    pub_epoch=r[52], config_epoch=r[53], lease_epoch=r[54], period=r[55], high_water=r[56],
-                   sync_state=r[57], marker_drop=r[58], link=r[59])
+                   sync_state=r[57], marker_drop=r[58], link=r[59], game_path=r[60], pass_flags=r[61],
+                   missed=u16(r, 62))
     elif 0x30 <= k <= 0x35:
         rec.update(part=k - 0x30, payload=r[16:64])
     return rec
 
 
-def assemble(records):
-    """Frames by frame_seq (A and B joined), CFG sets, checkpoints."""
+def expand_frame_p(prev, rec, game_path):
+    """A FRAME_P as the frame record it stands for, continuing prev (the frame
+    record of frame_seq - 1). send_us, delay and fn are not on the wire."""
+    shift = rec["shift"]
+    prev_raw = struct.unpack("<34H", prev["phys"])
+    raw = []
+    for c, f in enumerate(rec["fields"]):
+        if rec["delta"]:
+            d = f - 4096 if f >= 2048 else f
+            raw.append((prev_raw[c] + (d << shift)) & 0xFFFF)
+        else:
+            raw.append(f << shift)
+    seq = prev["frame_seq"] + 1
+    return dict(prev, kind=rec["kind"], compact=True, trace_seq=rec["trace_seq"], frame_seq=seq,
+                send_us=None, delay=None, fn=None, raw=rec["raw"], phys=struct.pack("<34H", *raw),
+                rx_us=(prev["rx_us"] + rec["rx_step"]) & 0xFFFFFFFF,
+                bits=bytes(rec["bits4"]) + bytes([rec["kind"] & 3]),
+                flags=prev["flags"] & 0x83, isr=(prev["isr"] + 1) & 0xFFFF,
+                snap=(prev["snap"] + rec["snap_step"]) & 0xFFFFFFFF, game_path=game_path)
+
+
+def assemble(records, undecodable=None):
+    """Frames by frame_seq (A and B joined, FRAME_P expanded), CFG sets,
+    checkpoints. undecodable: a list that gets every FRAME_P whose previous
+    frame record is missing."""
     frames, cfgs, ckpts, publishes, status = {}, [], {}, [], []
     pending_a = {}
     cfg = None
     ckpt = None
+    last_frame = None       # the last frame record, if it was complete
+    game_path = 0
     for rec in records:
         k = rec["kind"]
-        if k == 0x10:
+        if k & 0x80:
+            prev = last_frame
+            if prev is not None and ((prev["frame_seq"] + 1) & 0xFF) == rec["seq8"]:
+                last_frame = expand_frame_p(prev, rec, game_path)
+                frames[last_frame["frame_seq"]] = last_frame
+            else:
+                last_frame = None
+                if undecodable is not None:
+                    undecodable.append(rec)
+        elif k == 0x10:
             pending_a[rec["frame_seq"]] = rec
+            last_frame = None
         elif k == 0x11:
+            game_path = rec["game_path"]
             a = pending_a.pop(rec["frame_seq"], None)
+            last_frame = None
             if a is not None:
-                frames[rec["frame_seq"]] = dict(rec, phys=a["phys"] + rec["phys"])
+                frames[rec["frame_seq"]] = last_frame = dict(rec, phys=a["phys"] + rec["phys"])
         elif k == 0x12:
             publishes.append(rec)
         elif k == 0x20:
@@ -233,6 +285,7 @@ def assemble(records):
         elif 0x21 <= k <= 0x24 and cfg is not None and cfg["frame_seq"] == rec["frame_seq"]:
             cfg[k] = rec
         elif k == 0x28:
+            game_path = rec["game_path"]
             status.append(rec)
         elif 0x30 <= k <= 0x35:
             if rec["part"] == 0:
@@ -357,7 +410,7 @@ class LeaseSessionTests(TraceCase):
         for i, (a, b) in enumerate(zip(plain, leased)):
             self.assertEqual(a, b, f"game-facing submit #{i} differs under a lease")
         self.assertEqual(len(plain), len(leased))
-        self.assertGreater(len(self.leased.trace()), 500)
+        self.assertGreater(len(self.leased.trace()), 300)
         self.assertEqual(self.leased.counters["mode1_deferred_total"], 0)
         self.assertEqual(self.leased.counters["not_ready_retry_count"],
                          self.plain.counters["not_ready_retry_count"])
@@ -381,7 +434,9 @@ class LeaseSessionTests(TraceCase):
         for s in self.leased.trace():
             r = s[4]
             self.assertEqual(len(r), 64)
-            self.assertEqual((r[0], r[1], r[2], r[5], r[6], r[7]), (0x31, 1, 2, 0, 1, 0))
+            self.assertEqual((r[0], r[1], r[2]), (0x31, 1, 2))
+            if not r[3] & 0x80:     # a FRAME_P has frame fields there
+                self.assertEqual((r[5], r[6], r[7]), (0, 2, 0))
             seqs.append(r[4])
         # trace_seq counts every report: no gap in a loss-free session.
         for a, b in zip(seqs, seqs[1:]):
@@ -416,8 +471,14 @@ class LeaseSessionTests(TraceCase):
             self.assertEqual(f["lease_epoch"], 1)
             self.assertEqual(f["flags"] & 0x03, 1)          # protocol 1
             self.assertEqual(f["flags"] & FLAG_SIM, 0)
+            if f.get("compact"):
+                continue        # no send_fn and no publish delay on the wire
             self.assertEqual(f["fn"] & 0xC000, 0)
             self.assertLess(f["delay"], 2000)
+        # Most frames went as one report, the rest as FRAME_A + FRAME_B.
+        compact = sum(1 for f in frames.values() if f.get("compact"))
+        self.assertGreater(compact, len(frames) // 2)
+        self.assertLess(compact, len(frames))
         # The game path follows the session's segments.
         paths = {f["game_path"] for f in frames.values()}
         self.assertTrue({0x04, 0x24, 0x08, 0x03, 0x01, 0x10} <= paths, sorted(paths))
@@ -491,12 +552,25 @@ class LeaseSessionTests(TraceCase):
         self.assertEqual(first["boot_id"], self.leased.counters["boot_id"])
         self.assertEqual(first["sync_state"], 1)       # the lease-start sync point is still to come
         self.assertEqual(first["period"], 64)
-        for a, b in zip(status, status[1:]):
-            self.assertGreaterEqual(b["uptime"] - a["uptime"], 1000)
+        # Every second, and at once when the game path changes (one-report
+        # frames carry none): a change restarts the second.
+        path = None
+        changed = []
+        for rec in self.leased.records():
+            if rec["kind"] == 0x11:
+                path = rec["game_path"]
+            elif rec["kind"] == 0x28:
+                changed.append(path is not None and rec["game_path"] != path)
+                path = rec["game_path"]
+        self.assertGreaterEqual(sum(changed), 4)
+        for a, b, change in zip(status, status[1:], changed[1:]):
             self.assertLessEqual(b["uptime"] - a["uptime"], 1010)
+            if not change:
+                self.assertGreaterEqual(b["uptime"] - a["uptime"], 1000)
         for s in status:
             self.assertEqual((s["deferred"], s["trace_abort"], s["ring_drop"]), (0, 0, 0))
             self.assertLessEqual(s["high_water"], 8)
+            self.assertEqual((s["pass_flags"], s["missed"]), (0, 0))   # millisecond passes
         self.assertTrue(any(s["link"] == 0x03 for s in status))
 
     def test_trace_replays_through_the_real_algorithm(self):
@@ -574,9 +648,9 @@ class OverloadTests(TraceCase):
         recorded, uncovered = run.replay[3:5]
         self.assertGreaterEqual(spans, 10)
         self.assertEqual(uncovered, 0)
-        # 300 frames/s against 200 frame records/s of trace slots: at least
-        # 40 % recorded, all of it replayable.
-        self.assertGreaterEqual(recorded, 600)
+        # 500 frames/s against 400 trace slots/s on the millisecond pass
+        # clock: at least 40 % recorded, all of it replayable.
+        self.assertGreaterEqual(recorded, 1000)
         self.assertEqual(recorded, len(frames))
 
 
@@ -679,7 +753,8 @@ class RecordTests(TraceCase):
 
 class SyncedPassTests(TraceCase):
     """UsbTx passes placed by the USB SOF (usb_sof_sync.c): the pass clock
-    counts frames and the trace gets slots 2 to 4."""
+    counts frames, the trace gets slots 2 to 4, and one-report frames carry a
+    PSoC's ~300 fps."""
 
     def test_synced_passes_without_a_lease_are_byte_identical_to_the_base(self):
         base = self.run_ok(0, "base")
@@ -688,10 +763,68 @@ class SyncedPassTests(TraceCase):
         for i, (a, b) in enumerate(zip(base.subs, synced.subs)):
             self.assertEqual(a, b, f"submit #{i} differs")
 
+    def test_a_psoc_at_333_fps_is_recorded_whole_in_one_report_frames(self):
+        run = self.run_ok(15)
+        undecodable = []
+        frames, cfgs, ckpts, _, status = assemble(run.records(), undecodable)
+        self.assertEqual(undecodable, [])
+        self.assertGreaterEqual(len(frames), 1990)
+        for seq, f in frames.items():
+            t = run.truth[seq]
+            self.assertEqual((f["phys"], f["bits"], f["snap"]), (t["raw"], t["bits"], t["snap"]),
+                             f"frame {seq}")
+        compact = [f for f in frames.values() if f.get("compact")]
+        self.assertGreater(len(compact) * 10, len(frames) * 9)
+        self.assertTrue(all(not f["kind"] & 0x40 and (f["kind"] >> 3) & 7 == 4 for f in compact))
+        # Logical 32 and 33 ride in the kind byte.
+        self.assertTrue(any(f["bits"][4] for f in compact))
+        slots = {s[3] for s in run.trace()}
+        self.assertEqual(slots, {2, 3, 4})
+        self.assertEqual(run.counters["mode1_deferred_total"], 0)
+        self.assertEqual((run.counters["ring_drop_total"], run.counters["missed_total"]), (0, 0))
+        for s in status:
+            self.assertEqual(s["pass_flags"], 0x01)     # synced, position 0
+            self.assertEqual(s["missed"], 0)
+        # The heartbeat stops at 3 s: a STATUS with the new game path goes out
+        # within a few passes, not at the next second.
+        change = [s for s in status if s["game_path"] == 0]
+        self.assertTrue(change)
+        start = status[0]["uptime"] - 10
+        self.assertLess(change[0]["uptime"] - start - 3000, 10)
+        spans, replayed, matches, recorded, uncovered = run.replay
+        self.assertEqual((recorded, uncovered), (len(frames), 0))
+        self.assertGreater(matches, 25)
+
     def test_passes_move_when_the_host_polls_inside_them(self):
         run = self.run_ok(16)
         self.assertEqual(run.counters["pass_moves"], 1)
         self.assertGreater(run.counters["missed_total"], 500)
+
+    def test_frame_p_encodings_at_their_edges(self):
+        run = self.run_ok(17)
+        undecodable = []
+        frames, _, _, _, _ = assemble(run.records(), undecodable)
+        self.assertEqual(undecodable, [])
+        first = run.counters["edge_first"]
+        for seq in range(first, first + 31):
+            self.assertEqual(frames[seq]["phys"], run.truth[seq]["raw"], f"frame {seq}")
+        kinds = {frames[seq]["kind"] & 0xFC if frames[seq]["kind"] & 0x80 else frames[seq]["kind"]
+                 for seq in range(first, first + 31)}
+        self.assertEqual(kinds, {0x80, 0xA0, 0xC0, 0xD0, 0x11})
+
+    def test_a_lost_report_breaks_the_frame_p_chain_until_two_reports(self):
+        run = self.run_ok(15)
+        records = run.records()
+        index = next(i for i, r in enumerate(records) if r["kind"] & 0x80 and i > 100)
+        undecodable = []
+        frames, _, _, _, _ = assemble(records[:index] + records[index + 1:], undecodable)
+        self.assertGreater(len(undecodable), 0)
+        # Nothing wrong was decoded: every frame still equals the truth.
+        for seq, f in frames.items():
+            self.assertEqual(f["phys"], run.truth[seq]["raw"], f"frame {seq}")
+        # The chain resumes at the next FRAME_A + FRAME_B.
+        resumed = next(i for i, r in enumerate(records) if i > index and r["kind"] == 0x11)
+        self.assertEqual(len(undecodable), sum(1 for r in records[index + 1:resumed] if r["kind"] & 0x80))
 
 
 class CaptureTests(unittest.TestCase):
@@ -1014,12 +1147,12 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 # Cost of the trace against BASE_REV, summed over the objects it touches, with
 # the Release flags (docs/touch-trace.md "Cost"). The spec's gate (final_spec
 # section 1.2, P2 test 18) is 2.8 KB of flash and 1.2 KB of .bss. The .bss part
-# is met. The flash part is NOT: the module measured 3306 B here (image delta
-# 3304 B, GNU Tools for STM32 13.3.rel1); with the SOF-placed UsbTx passes that
-# came after it (usb_sof_sync.c, 270 B, and the pass clock in usb_reporter.c and
-# app_freertos.c) the objects measure 3884 B. Amending the spec gate or
-# trimming the module is the owner's decision and has not been made. Until
-# then:
+# is met. The flash part is NOT: the first trace measured 3306 B here (image
+# delta 3304 B, GNU Tools for STM32 13.3.rel1). Rev. 2 adds one-report frames
+# (FRAME_P, ~600 B in touch_trace.c) and SOF-placed UsbTx passes (the pass
+# clock in usb_reporter.c and app_freertos.c, ~420 B, and usb_sof_sync.c,
+# 270 B): 4634 B. Amending the spec gate or trimming is the owner's decision
+# and has not been made. Until then:
 # - the spec's flash gate stays below as an expected failure, so every run
 #   reports it, and trimming below it turns into an unexpected success that
 #   fails the run until this is updated;
@@ -1028,7 +1161,7 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 #   no budget.
 SPEC_FLASH_GATE = 2800
 SPEC_BSS_GATE = 1200
-FLASH_MEASURED = 3884
+FLASH_MEASURED = 4634
 FLASH_PIN = FLASH_MEASURED + 34
 
 

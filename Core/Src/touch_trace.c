@@ -50,7 +50,7 @@
 #define TT_REPORT_ID 0x31u
 #define TT_FAMILY_VERSION 0x01u
 #define TT_MODE_TRACE 0x02u
-#define TT_FORMAT 0x01u
+#define TT_FORMAT 0x02u	/* 2: FRAME_P and STATUS 60..63 */
 
 #define TT_KIND_FRAME_A 0x10u
 #define TT_KIND_FRAME_B 0x11u
@@ -62,7 +62,12 @@
 #define TT_KIND_CFG_CONST 0x24u
 #define TT_KIND_STATUS 0x28u
 #define TT_KIND_CHECKPOINT 0x30u
+/* FRAME_P, one frame in one report: kind bit 7, encoding in bit 6 (DELTA12),
+ * shift in bits 3-5, touch bits of logical 32 and 33 in bits 0-1. */
+#define TT_KIND_FRAME_P 0x80u
+#define TT_KIND_FRAME_P_DELTA 0x40u
 
+#define TT_FLAG_PROTOCOL 0x03u
 #define TT_FLAG_LEASE_FIRST 0x04u
 #define TT_FLAG_CFG_PRECEDES 0x08u
 #define TT_FLAG_CKPT_AFTER 0x10u
@@ -81,6 +86,9 @@
 #define TT_CKPT_PART_SIZE 48u
 #define TT_CKPT_PARTS 6u
 #define TT_PUBLISH_DELAY_MAX 0xFFFFu
+#define TT_P_SHIFT_MAX 4u
+#define TT_P_FIELDS 13u		/* first packed byte of a FRAME_P */
+#define TT_P_NO_FIT 0xFFu
 #define TT_FNR_MASK 0x3FFFu	/* FN, LSOF, LCK; RXDM/RXDP (line state) masked */
 #define TT_FNV_OFFSET 2166136261u
 #define TT_FNV_PRIME 16777619u
@@ -172,6 +180,21 @@ typedef struct {
 	uint8_t publish_marker_drop;
 	volatile uint8_t ring_head;
 	volatile uint8_t ckpt_state;
+
+	/* The last frame record, which a FRAME_P continues: valid only for the
+	 * frame right before the one being recorded. key = the epochs and the
+	 * flag bits a FRAME_P carries over (reset, stale, config, pub, lease,
+	 * SIM | protocol). */
+	uint32_t prev_rx_us;
+	uint32_t prev_snapshot_seq;
+	uint16_t prev_isr_frames;
+	uint8_t prev_valid;
+	uint8_t prev_key[6];
+	uint16_t prev_raw[CAPSENSE_CHANNEL_COUNT];
+
+	/* game_path now (UsbTx) and in the last FRAME_B or STATUS sent. */
+	uint8_t game_path;
+	uint8_t sent_game_path;
 
 	/* Consumer, UsbTx_Task. */
 	volatile uint8_t ring_tail;
@@ -482,35 +505,159 @@ static void tt_capture_checkpoint(void)
 	tt.ckpt_state = TT_CKPT_READY;
 }
 
-static void tt_put_frame(uint8_t flags, uint32_t now_us)
+/* The 34 raw values as 12-bit fields in 17 groups of 3 bytes (FRAME_P):
+ * ABS12 f = raw >> shift, DELTA12 f = (raw - prev) / 2^shift, two's
+ * complement. shift is the largest (up to 4) that every value, and for DELTA12
+ * every previous value, is a multiple of: a PSoC channel scanned at 12 bits
+ * arrives shifted left by 4. Returns the shift, or TT_P_NO_FIT when a field
+ * does not fit (dst is then partly written). */
+static uint8_t tt_pack12(uint8_t *dst, const uint16_t *prev)
+{
+	const uint16_t *raw = Touch.channel_raw;
+	uint32_t bits = 0u;
+	uint8_t shift;
+	uint8_t i;
+
+	for (i = 0u; i < CAPSENSE_CHANNEL_COUNT; i++) {
+		bits |= raw[i];
+		if (prev != NULL) {
+			bits |= prev[i];
+		}
+	}
+	shift = (bits == 0u) ? TT_P_SHIFT_MAX : (uint8_t)__builtin_ctz(bits);
+	if (shift > TT_P_SHIFT_MAX) {
+		shift = TT_P_SHIFT_MAX;
+	}
+	for (i = 0u; i < CAPSENSE_CHANNEL_COUNT; i += 2u) {
+		int32_t field[2];
+		uint8_t k;
+
+		for (k = 0u; k < 2u; k++) {
+			int32_t value = (int32_t)raw[i + k];
+
+			if (prev != NULL) {
+				/* Exact: both are multiples of 2^shift. */
+				value = (value - (int32_t)prev[i + k]) / (int32_t)(1u << shift);
+				if ((value < -2048) || (value > 2047)) {
+					return TT_P_NO_FIT;
+				}
+			} else {
+				value >>= shift;
+				if (value > 4095) {
+					return TT_P_NO_FIT;
+				}
+			}
+			field[k] = value;
+		}
+		dst[0] = (uint8_t)field[0];
+		dst[1] = (uint8_t)(((uint32_t)field[0] >> 8) & 0x0Fu) |
+				(uint8_t)(((uint32_t)field[1] & 0x0Fu) << 4);
+		dst[2] = (uint8_t)((uint32_t)field[1] >> 4);
+		dst += 3;
+	}
+	return shift;
+}
+
+/* One report instead of FRAME_A + FRAME_B (docs/touch-trace.md "FRAME_P"),
+ * for a plain frame that continues the previous frame record: everything a
+ * FRAME_B carries beyond the raw values and bits is either unchanged, one
+ * step on, or a small delta. 0 when the frame needs the two reports. */
+static uint8_t tt_put_frame_p(uint8_t flags, const uint8_t *key,
+		uint32_t snapshot_seq, uint8_t continues)
+{
+	uint8_t *report;
+	uint8_t bits[5];
+	uint8_t kind;
+	uint8_t shift;
+	uint32_t snapshot_step = snapshot_seq - tt.prev_snapshot_seq;
+	uint32_t rx_step = capsense_published_frame_us - tt.prev_rx_us;
+
+	if ((continues == 0u) ||
+			((flags & (uint8_t)~(TT_FLAG_SIM | TT_FLAG_PROTOCOL)) != 0u) ||
+			(memcmp(key, tt.prev_key, sizeof(tt.prev_key)) != 0) ||
+			((uint16_t)capsense_published_isr_count !=
+					(uint16_t)(tt.prev_isr_frames + 1u)) ||
+			(snapshot_step - 1u > 254u) || (rx_step > 0xFFFFu)) {
+		return 0u;
+	}
+	report = tt.ring[tt.ring_head & (TT_RING_SLOTS - 1u)];
+	kind = TT_KIND_FRAME_P;
+	shift = tt_pack12(&report[TT_P_FIELDS], NULL);
+	if (shift == TT_P_NO_FIT) {
+		kind |= TT_KIND_FRAME_P_DELTA;
+		shift = tt_pack12(&report[TT_P_FIELDS], tt.prev_raw);
+		if (shift == TT_P_NO_FIT) {
+			return 0u;
+		}
+	}
+	capsense_trace_pack_touch_status(bits);
+	report[0] = TT_REPORT_ID;
+	report[1] = TT_FAMILY_VERSION;
+	report[2] = TT_MODE_TRACE;
+	report[3] = (uint8_t)(kind | (shift << 3) | (bits[4] & 0x03u));
+	report[4] = 0u;
+	report[5] = (uint8_t)tt.frame_seq;
+	report[6] = (uint8_t)snapshot_step;
+	tt_put16(&report[7], (uint16_t)rx_step);
+	memcpy(&report[9], bits, 4u);
+	tt_ring_publish();
+	return 1u;
+}
+
+/* continues: the previous frame (frame_seq - 1) has a frame record. 0 when
+ * the frame needs two reports and the ring has room for one. */
+static uint8_t tt_put_frame(uint8_t flags, uint32_t now_us, uint8_t continues)
 {
 	uint8_t *report;
 	uint32_t delay_us;
+	uint32_t snapshot_seq = input_snapshot_last_touch_seq();
+	uint8_t key[6];
 
-	report = tt_ring_begin(TT_KIND_FRAME_A);
-	memcpy(&report[16], &Touch.data[0], 48u);
-	tt_ring_publish();
-
-	report = tt_ring_begin(TT_KIND_FRAME_B);
-	memcpy(&report[16], &Touch.data[48], 20u);
-	tt_put32(&report[36], capsense_published_frame_us);
-	capsense_trace_pack_touch_status(&report[40]);
-	delay_us = now_us - capsense_published_frame_us;
-	tt_put16(&report[45], (uint16_t)((delay_us > TT_PUBLISH_DELAY_MAX) ?
-			TT_PUBLISH_DELAY_MAX : delay_us));
-	report[47] = capsense_reset_epoch;
-	report[48] = capsense_stale_epoch;
-	report[49] = tt.config_epoch;
 	if (capsense_published_frame_sim != 0u) {
 		flags |= TT_FLAG_SIM;
 	}
-	report[50] = (uint8_t)(flags | (capsense_protocol_version & 0x03u));
-	tt_put16(&report[51], (uint16_t)capsense_published_isr_count);
-	tt_put32(&report[53], input_snapshot_last_touch_seq());
-	report[58] = tt.lease_epoch;
-	tt_put16(&report[59], (uint16_t)tt.boot_id);
-	report[61] = tt.pub_epoch;
-	tt_ring_publish();
+	flags |= (uint8_t)(capsense_protocol_version & TT_FLAG_PROTOCOL);
+	key[0] = capsense_reset_epoch;
+	key[1] = capsense_stale_epoch;
+	key[2] = tt.config_epoch;
+	key[3] = tt.pub_epoch;
+	key[4] = tt.lease_epoch;
+	key[5] = (uint8_t)(flags & (TT_FLAG_SIM | TT_FLAG_PROTOCOL));
+
+	if (tt_put_frame_p(flags, key, snapshot_seq, continues) == 0u) {
+		if (tt_ring_free() < TT_FRAME_RECORDS) {
+			return 0u;
+		}
+		report = tt_ring_begin(TT_KIND_FRAME_A);
+		memcpy(&report[16], &Touch.data[0], 48u);
+		tt_ring_publish();
+
+		report = tt_ring_begin(TT_KIND_FRAME_B);
+		memcpy(&report[16], &Touch.data[48], 20u);
+		tt_put32(&report[36], capsense_published_frame_us);
+		capsense_trace_pack_touch_status(&report[40]);
+		delay_us = now_us - capsense_published_frame_us;
+		tt_put16(&report[45], (uint16_t)((delay_us > TT_PUBLISH_DELAY_MAX) ?
+				TT_PUBLISH_DELAY_MAX : delay_us));
+		report[47] = capsense_reset_epoch;
+		report[48] = capsense_stale_epoch;
+		report[49] = tt.config_epoch;
+		report[50] = flags;
+		tt_put16(&report[51], (uint16_t)capsense_published_isr_count);
+		tt_put32(&report[53], snapshot_seq);
+		report[58] = tt.lease_epoch;
+		tt_put16(&report[59], (uint16_t)tt.boot_id);
+		report[61] = tt.pub_epoch;
+		tt_ring_publish();
+	}
+
+	tt.prev_valid = 1u;
+	tt.prev_rx_us = capsense_published_frame_us;
+	tt.prev_snapshot_seq = snapshot_seq;
+	tt.prev_isr_frames = (uint16_t)capsense_published_isr_count;
+	memcpy(tt.prev_key, key, sizeof(tt.prev_key));
+	memcpy(tt.prev_raw, Touch.channel_raw, sizeof(tt.prev_raw));
+	return 1u;
 }
 
 /* Touch_Task, right after the frame's game-facing publish. */
@@ -522,9 +669,14 @@ void touch_trace_on_frame(void)
 	uint8_t period = 0u;
 	uint8_t flags;
 	uint8_t live;
+	uint8_t continues;
 	uint32_t primask;
 
 	tt.frame_seq++;
+	/* tt_put_frame sets it again; every path that records no frame leaves
+	 * the next frame without a record to continue. */
+	continues = tt.prev_valid;
+	tt.prev_valid = 0u;
 
 	primask = critical_section_enter();
 	live = tt_lease_live_locked(now_ms);
@@ -591,31 +743,41 @@ void touch_trace_on_frame(void)
 			return;
 		}
 	} else {
-		if (tt_ring_free() < TT_FRAME_RECORDS) {
+		/* Two free slots take any frame. One takes a FRAME_P only, so the
+		 * periodic CFG and checkpoint wait for a frame with more room: a
+		 * sync point leaves the ring nearly full, and at a PSoC's ~300 fps
+		 * the frame after it would otherwise be lost. */
+		if (tt_ring_free() >= TT_FRAME_RECORDS) {
+			if ((tt.frames_since_cfg >= TT_CFG_PERIOD_FRAMES) &&
+					(tt_ring_free() >= (TT_CFG_RECORDS + TT_FRAME_RECORDS))) {
+				tt_put_cfg(0u);
+				flags |= TT_FLAG_CFG_PRECEDES;
+				tt.frames_since_cfg = 0u;
+			}
+			if ((period != 0u) && (tt.frames_since_ckpt >= period)) {
+				if (tt.ckpt_state == TT_CKPT_FREE) {
+					tt_capture_checkpoint();
+					flags |= TT_FLAG_CKPT_AFTER;
+					tt.frames_since_ckpt = 0u;
+				} else {
+					tt.ckpt_skipped_total++;
+				}
+			}
+		}
+		if ((tt_ring_free() == 0u) ||
+				(tt_put_frame(flags, now_us, continues) == 0u)) {
 			tt.ring_drop_total++;
 			tt.records_lost = 1u;
 			tt.sync_pending = TOUCH_TRACE_SYNC_LOSS;
 			return;
 		}
-		if ((tt.frames_since_cfg >= TT_CFG_PERIOD_FRAMES) &&
-				(tt_ring_free() >= (TT_CFG_RECORDS + TT_FRAME_RECORDS))) {
-			tt_put_cfg(0u);
-			flags |= TT_FLAG_CFG_PRECEDES;
-			tt.frames_since_cfg = 0u;
-		}
-		if ((period != 0u) && (tt.frames_since_ckpt >= period)) {
-			if (tt.ckpt_state == TT_CKPT_FREE) {
-				tt_capture_checkpoint();
-				flags |= TT_FLAG_CKPT_AFTER;
-				tt.frames_since_ckpt = 0u;
-			} else {
-				tt.ckpt_skipped_total++;
-			}
-		}
 		tt.records_lost = 0u;
+		tt.frames_since_cfg++;
+		tt.frames_since_ckpt++;
+		return;
 	}
 
-	tt_put_frame(flags, now_us);
+	(void)tt_put_frame(flags, now_us, continues);
 	tt.frames_since_cfg++;
 	tt.frames_since_ckpt++;
 }
@@ -652,7 +814,13 @@ static uint8_t tt_status_due(uint32_t now_ms)
 		return 0u;
 	}
 	return (uint8_t)((tt.status_due != 0u) ||
+			(tt.game_path != tt.sent_game_path) ||
 			((uint32_t)(now_ms - tt.last_status_ms) >= TT_STATUS_PERIOD_MS));
+}
+
+void touch_trace_note_game_path(uint8_t game_path)
+{
+	tt.game_path = game_path;
 }
 
 uint8_t touch_trace_backlog(uint32_t now_ms)
@@ -705,6 +873,9 @@ static void tt_build_status(uint8_t *report, uint32_t now_ms,
 	report[57] = (uint8_t)(((tt.sync_pending | tt.sync_request) != 0u) ? 1u : 0u);
 	report[58] = tt.publish_marker_drop;
 	report[59] = link;
+	report[60] = tt.game_path;
+	report[61] = usb->pass_flags;
+	tt_put16(&report[62], usb->missed_collections);
 }
 
 /* UsbTx_Task. Order: STATUS when due, then the staged checkpoint while the
@@ -747,13 +918,16 @@ uint8_t *touch_trace_prepare_send(uint8_t game_path,
 	}
 
 	/* Uncommitted: a submit the endpoint refuses is retried with the same
-	 * value, so trace_seq gaps only ever mean lost reports. */
+	 * value, so trace_seq gaps only ever mean lost reports. A FRAME_P has no
+	 * send time: its bytes 5..15 are frame fields. */
 	report[4] = tt.trace_seq;
-	if (report[3] == TT_KIND_FRAME_B) {
-		report[57] = game_path;
-		tt_put16(&report[62], (uint16_t)(USB->FNR & TT_FNR_MASK));
+	if ((report[3] & TT_KIND_FRAME_P) == 0u) {
+		if (report[3] == TT_KIND_FRAME_B) {
+			report[57] = game_path;
+			tt_put16(&report[62], (uint16_t)(USB->FNR & TT_FNR_MASK));
+		}
+		tt_put32(&report[12], touch_trace_now_us());
 	}
-	tt_put32(&report[12], touch_trace_now_us());
 	tt.tx_source = source;
 	return report;
 }
@@ -764,7 +938,14 @@ uint8_t *touch_trace_prepare_send(uint8_t game_path,
  * STATUS request it raises is never cleared unsent. */
 void touch_trace_report_sent(void)
 {
+	uint8_t ring_kind = (tt.tx_source == TT_SRC_RING) ?
+			tt.ring[tt.ring_tail & (TT_RING_SLOTS - 1u)][3] : 0u;
+
 	tt.trace_seq++;
+	/* Both carry the game_path of this pass (touch_trace_note_game_path). */
+	if ((tt.tx_source == TT_SRC_STATUS) || (ring_kind == TT_KIND_FRAME_B)) {
+		tt.sent_game_path = tt.game_path;
+	}
 	if (tt.tx_source == TT_SRC_STATUS) {
 		tt.status_due = 0u;
 		tt.last_status_ms = tt.tx_status_ms;

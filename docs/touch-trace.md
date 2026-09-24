@@ -18,8 +18,14 @@ them alone:
 - nothing changes on MI_01, vendor HID, CDC or the keyboard, and the mode-1
   bytes and timing stay the same when the host collects every IN transfer in
   time;
-- without a lease every endpoint sends exactly what firmware v1.7.0-beta.2 sent
-  (`tests/test_touch_trace.py` compares the two byte for byte).
+- without a lease every endpoint sends exactly the bytes firmware v1.7.0-beta.2
+  sent, in the same passes (`tests/test_touch_trace.py` compares the two byte
+  for byte). The passes themselves now sit at a fixed point of each USB frame
+  ([Pass timing](usb-endpoints.md#pass-timing)).
+
+A real PSoC scans continuously, as fast as its UART carries the 70-byte frames:
+about 317 frames per second. Most frames go as one report (FRAME_P), so the
+trace records every one of them.
 
 A trace is only recorded while a host holds a **lease** (command `0x2D`, vendor
 HID only). Two hosts use it: `scripts/touch_hid_monitor.py --trace` on the bench,
@@ -27,8 +33,10 @@ and AquaMai's `[Utils.InputTrace]` during play, which merges it with what the
 game expected and received.
 
 **Hosts MUST dispatch MI_05 reports on byte 2 (`mode`).** Released readers do:
-Affine_IO v1.1.2 and the Universals Hub reject every trace report (byte 2 is
-`0x02`; bytes 5 and 7 are `0x00`), and Affine_IO v1.2.0 does not open MI_05.
+Affine_IO v1.1.2, the Universals Hub and CurvaMods reject every trace report
+(byte 2 is `0x02`), and Affine_IO v1.2.0 does not open MI_05. Trace readers then
+dispatch on byte 3 (`kind`) before anything else: a FRAME_P has none of the
+common header after byte 4.
 
 ## Lease: command `0x2D`
 
@@ -71,25 +79,28 @@ frames); support shows as mode-2 reports on MI_05, a STATUS report first.
 
 ### Common header
 
+Every kind but FRAME_P:
+
 | Off | Size | Field |
 |---|---|---|
 | 0 | 1 | report ID `0x31` |
 | 1 | 1 | `0x01` |
 | 2 | 1 | mode `0x02` |
 | 3 | 1 | kind (below) |
-| 4 | 1 | `trace_seq`: +1 per report accepted by the endpoint, all kinds. A gap is a lost report |
+| 4 | 1 | `trace_seq`: +1 per report accepted by the endpoint, all kinds (FRAME_P included). A gap is a lost report |
 | 5 | 1 | `0x00` |
-| 6 | 1 | trace format `0x01` |
+| 6 | 1 | trace format `0x02` (`0x01` before FRAME_P: no FRAME_P, STATUS bytes 60..63 zero) |
 | 7 | 1 | `0x00` |
 | 8 | 4 | `frame_seq`: frames published since boot (the first is 1), leased or not. FRAME: this frame; CFG: the frame the configuration was recorded with; CHECKPOINT: the state after this frame; PUBLISH and STATUS: the latest frame |
 | 12 | 4 | `send_us`: device microseconds right before the submit |
 
 | Kind | Name | When |
 |---|---|---|
-| `0x10`, `0x11` | FRAME_A, FRAME_B | every recorded frame |
+| bit 7 set | FRAME_P | a recorded frame in one report, when it continues the previous one (below) |
+| `0x10`, `0x11` | FRAME_A, FRAME_B | every other recorded frame |
 | `0x12` | PUBLISH | every touch publish without a frame (link went offline, link reset) |
 | `0x20`..`0x24` | CFG_ID, CFG_SHEET, CFG_THR_A, CFG_THR_B, CFG_CONST | at sync points, and every 256 recorded frames |
-| `0x28` | STATUS | at lease start and resync, then every second |
+| `0x28` | STATUS | at lease start and resync, when the game path changes, and every second |
 | `0x30`..`0x35` | CHECKPOINT parts 0..5 | at sync points, after a loss, and every checkpoint period |
 
 ### FRAME_A (`0x10`) and FRAME_B (`0x11`)
@@ -133,6 +144,56 @@ order: exactly what `capsense_check()` consumed.
 | 3 | touch scan on (`{STAT}`) |
 | 4 | benchmark quiet period |
 | 5 | heartbeat on the COM port within 300 ms |
+
+### FRAME_P (kind bit 7): one frame in one report
+
+FRAME_A + FRAME_B take two of the 600 trace slots a second, and a PSoC sends
+about 317 frames a second. A FRAME_P carries the same frame in one report: the
+34 raw values as 12-bit fields, and the rest as steps from the previous frame
+record, which it continues.
+
+| Off | Size | Field |
+|---|---|---|
+| 0..2 | 3 | `31 01 02` |
+| 3 | 1 | kind `0x80 \| enc << 6 \| shift << 3 \| t33 << 1 \| t32`; bit 2 is 0 |
+| 4 | 1 | `trace_seq` |
+| 5 | 1 | `frame_seq & 0xFF` (the previous frame record's + 1) |
+| 6 | 1 | `snapshot_seq` minus the previous frame record's (1..255) |
+| 7 | 2 | `rx_us` minus the previous frame record's (u16) |
+| 9 | 4 | touch bits of logical 0..31 (FRAME_B bytes 40..43) |
+| 13 | 51 | 34 12-bit fields `f[c]`, physical order, 17 groups of 3 bytes |
+
+- `t32`, `t33`: the touch bits of logical 32 and 33 (FRAME_B byte 44).
+- Group k (bytes `13 + 3k` .. `15 + 3k`) holds `f[2k]` and `f[2k + 1]`:
+  `b0 = f[2k] & 0xFF`, `b1 = f[2k] >> 8 | (f[2k + 1] & 0x0F) << 4`,
+  `b2 = f[2k + 1] >> 4`.
+- `enc` 0, ABS12: `raw[c] = f[c] << shift`.
+- `enc` 1, DELTA12: `raw[c] = prev_raw[c] + (sext12(f[c]) << shift)` (mod
+  2^16), `prev_raw` being the previous frame record's values.
+- `shift` is 0..4: the largest that every value (for DELTA12 every previous
+  value too) is a multiple of, at most 4. A PSoC channel scanned at 12 bits
+  arrives shifted left by 4, so its frames are ABS12 with shift 4; the PSoC's
+  SmartSense picks the resolution at run time, so other shifts and DELTA12
+  occur.
+
+The firmware writes FRAME_P instead of FRAME_A + FRAME_B when the frame is
+plain (no LEASE_FIRST, CFG_PRECEDES, CKPT_AFTER, RECORDS_LOST or SYNC), the
+previous frame has a frame record, nothing a FRAME_B carries over changed
+(`reset_epoch`, `stale_epoch`, `config_epoch`, `pub_epoch`, `lease_epoch`,
+protocol, SIM), the PSoC frame counter moved by exactly one, the two steps fit
+their bytes, and the values fit ABS12 or, failing that, DELTA12. Both
+encodings are lossless; a frame that fits neither goes as FRAME_A + FRAME_B.
+
+A reader expands a FRAME_P into the FRAME_B fields: `frame_seq`, `rx_us`,
+`snapshot_seq` and the PSoC frame counter step on from the previous frame
+record, the epochs, `boot_id` and flags bits 0-1 and 7 carry over, the other
+flags are 0, and the game path is the latest one a FRAME_B or STATUS carried
+(a change sends a STATUS at once). `send_us`, the publish delay and the USB
+frame number are not on the wire. A FRAME_P decodes only when the frame record
+before it did: a lost report that held it (a `trace_seq` gap) leaves the
+FRAME_P reports after it undecodable up to the next FRAME_A + FRAME_B, at most
+one checkpoint period away. `tools/touch_trace` also refuses a FRAME_P after a
+long silence of the host, where the 8-bit `frame_seq` could match by chance.
 
 ### PUBLISH (`0x12`)
 
@@ -229,9 +290,12 @@ Bytes 0..286 come from `capsense_trace_export_state()` in `capsense_core.c`.
 | 57 | 1 = a sync point or a loss resumption is pending |
 | 58 | `publish_marker_drop` (u8) |
 | 59 | link: bit 0 online, bit 1 protocol locked |
+| 60 | game path now (bits as FRAME_B byte 57) |
+| 61 | bit 0: sent from a SOF-placed UsbTx pass; bits 1-2: pass position (0: 800 us, 1: 133 us, 2: 467 us after SOF) |
+| 62 | missed collections (u16): SOF-placed passes that found MI_05 or MI_01 still holding what the previous pass submitted |
 
 STATUS goes out even while the PSoC link is down, so a dead link is told apart
-from a firmware without the trace.
+from a firmware without the trace. Bytes 60..63 exist from trace format 2 on.
 
 ## Recording rules
 
@@ -248,13 +312,14 @@ that pass, so a CFG describes exactly the configuration that frame used.
   gap that contains the frame of a CFG set is therefore not a loss: it holds
   the frames held back for the sync point and the sync frame itself. No frame
   is ever recorded under an unrecorded configuration.
-- **Loss.** A frame that finds fewer than 2 free slots is dropped
-  (`ring_drop_total`). Recording resumes at the first frame where 2 slots and
-  the staging are free, with a checkpoint of that frame (RECORDS_LOST,
-  CKPT_AFTER): its configuration is the recorded one, a change would have raised
-  a sync point. Frames in between count as suppressed. A config change, a
-  resync or a new lease before that frame makes it a full sync point instead,
-  with RECORDS_LOST.
+- **Loss.** A frame that finds no free slot, or one free slot and no FRAME_P
+  that encodes it, is dropped (`ring_drop_total`); with one slot the periodic
+  CFG and checkpoint wait for the next frame. Recording resumes at the first
+  frame where 2 slots and the staging are free, with a checkpoint of that frame
+  (RECORDS_LOST, CKPT_AFTER): its configuration is the recorded one, a change
+  would have raised a sync point. Frames in between count as suppressed. A
+  config change, a resync or a new lease before that frame makes it a full sync
+  point instead, with RECORDS_LOST.
 - **Periodic.** A CFG set every 256 recorded frames (when 7 slots are free); a
   checkpoint every checkpoint period (skipped and counted while the staging is
   still being sent).
@@ -262,31 +327,38 @@ that pass, so a CFG describes exactly the configuration that frame used.
   reproduce every touch bit and every later checkpoint.
 
 UsbTx_Task sends STATUS when due, then the checkpoint parts while the ring is
-less than half full, then the ring. Trace reports use slot 2 of the 5 ms window
-when anything is waiting and slot 3 when 3 or more are (after part 0 at 0 and
-part 1 at 1). At 33 frames per second the trace takes about 71 reports per
-second; every frame is recorded up to about 185 frames per second. Faster, the
-trace records what fits (42 % of the frames at 300 fps in the host model, which
-also stalls the host for 40 ms) and every recorded span stays replayable. A host that skips a poll after a slot-3 report
-can delay the next mode-1 part by one pass; STATUS counts it.
+less than half full, then the ring. Trace reports take the slots of the 5 ms
+window after part 0 (slot 0) and part 1 (slot 1):
 
-**Host phase bands (measured on the bench, not in the host model).** The host
-takes MI_05 once per USB frame, and the MCU clock (HSI16, no crystal) runs
-600 to 960 ppm off the host's frames on the bench board, so the phase of the
-host's poll against UsbTx_Task's 1 ms pass slides through a whole millisecond
-about every 1.3 s. In 60 to 265 ms of each such cycle (median 80 ms) the host
-collects each report only after the next pass has looked at the endpoint:
-mode-1 part 1 then goes at 2 ms instead of 1, with or without a lease
-(`not_ready_retry` of `0x29`, about 7 % of the frames), and the trace gets no
-slot at all, because part 1 takes slot 2 and the endpoint is still busy at
-slot 3. At the PSoC's rate the ring rides out most bands; a long one, or one
-right after a CFG set, drops a frame and recording resumes with a checkpoint
-(RECORDS_LOST). Bench, SIM image at 33 fps for 30 minutes: 26 losses, 34 of
-59,955 frames not recorded, every recorded frame and all 922 checkpoints
-replayed exactly, mode 1 untouched (`mode1_deferred` 0, no drop). At 200 fps
-(the default SIM image) every band costs a loss and about 92 % of the frames
-are recorded. A tool's what-if that runs free across such a loss is
-approximate after it.
+- SOF-placed passes (the normal case, see
+  [Pass timing](usb-endpoints.md#pass-timing)): slots 2, 3 and 4, each whenever
+  anything is waiting, 600 reports per second. What a pass submits is collected
+  before the next pass, so a trace report never holds up mode 1; only a poll the
+  host itself skips right after slot 4 delays the next part 0, by one frame
+  (STATUS `mode1_deferred_total`).
+- Millisecond passes (no SOF): slot 2 whenever anything is waiting and slot 3
+  when 3 or more are, as before.
+
+A PSoC at about 317 frames per second then needs about 360 reports a second:
+one per frame, plus a FRAME_A + FRAME_B and a six-part checkpoint every
+checkpoint period and a CFG set every 256 frames. Bench, SIM image at 333 fps
+with 12-bit values, 60 s: 377 trace reports a second, all 19,983 frames
+recorded (98.4 % as FRAME_P), no loss, replayed exactly with all 312
+checkpoints; mode 1 at 400 reports and MI_01 at 1000 reports a second, STATUS
+0 missed collections. In the host model a PSoC at 500 fps on millisecond
+passes still overloads the trace, which records what fits (53 % of the frames)
+and every recorded span stays replayable.
+
+**Host phase bands (before SOF-placed passes).** UsbTx_Task used to run on the
+1 ms RTOS tick, clocked by the HSI16 RC oscillator (no crystal) that runs 600
+to 960 ppm off the host's frames on the bench board. The pass slid across the
+host's poll once every ~1.3 s, and for 60 to 265 ms each time (median 80 ms)
+the host collected each report only after the next pass had looked: mode-1
+part 1 went at 2 ms instead of 1 (about 7 % of the frames), MI_01 lost every
+other slot, and the trace got no slot at all. SIM image at 33 fps for 30
+minutes: 26 losses, 34 of 59,955 frames not recorded; at 200 fps about 92 % of
+the frames recorded. The passes now follow the host's frames, and the bands
+are gone.
 
 ## Timing
 
@@ -300,7 +372,9 @@ so the fit must also split at such steps. A stamp taken by the UART4
 interrupt while the tick interrupt has cleared its flag but not yet counted is
 1000 us early; correct isolated -1000 us steps. The frame number in FRAME_B
 bytes 62..63 gives a second clock (the host's USB frames) where bit 13 is set
-and bits 11-12 are clear.
+and bits 11-12 are clear. A FRAME_P has no send time: the fit uses the reports
+that carry `send_us` (FRAME_A/B, CFG, CHECKPOINT, STATUS, PUBLISH), a few dozen
+a second at a PSoC's rate.
 
 ## Replay identity
 
@@ -360,25 +434,29 @@ game expected and received; see the `[Utils.InputTrace]` description there.
 
 ## Cost
 
-3.3 KB of flash (3304 bytes on top of v1.7.0-beta.2) and 968 bytes of RAM (a
-ring of 8 reports, the checkpoint staging and one report buffer); no heap, no
+About 4.6 KB of flash on top of v1.7.0-beta.2 (4634 bytes in the objects it
+touches): 3.3 KB for the trace, about 600 bytes for FRAME_P and about 700 for
+the SOF-placed passes (`usb_sof_sync.c` and the pass clock in
+`usb_reporter.c`). About 1.1 KB of RAM (a ring of 8 reports, the checkpoint
+staging, one report buffer and the previous frame for DELTA12); no heap, no
 USB packet memory, no descriptor change. Touch_Task spends a few microseconds
 per frame after the publish; UsbTx_Task one or two per trace report, at the end
-of its pass. Building with `TOUCH_TRACE_ENABLE=0` removes it all, `0x2D`
-included.
+of its pass. Building with `TOUCH_TRACE_ENABLE=0` removes the trace, `0x2D`
+included; `USB_SOF_SYNC_ENABLE=0` brings back the 1 ms passes.
 
 The design gated the trace at 2.8 KB of flash and 1.2 KB of RAM. RAM is within
-it; flash is not, by about 500 bytes, and whether to raise the gate or trim the
-module is still open. `tests/test_touch_trace.py` reports the 2.8 KB gate as an
-expected failure and fails on any growth past the measured size.
+it; flash is not, and whether to raise the gate or trim is still open.
+`tests/test_touch_trace.py` reports the 2.8 KB gate as an expected failure and
+fails on any growth past the measured size.
 
 ## Source and tests
 
 - `Core/Src/touch_trace.c`, `Core/Inc/touch_trace.h`: lease, recording rules,
-  ring, STATUS.
-- `Core/Src/usb_reporter.c`: the slot decision and the submit at the end of the
-  pass; the accounting that keeps trace reports out of the mode-1 statistics
-  (`0x29`, `0x2C`).
+  FRAME_P, ring, STATUS.
+- `Core/Src/usb_reporter.c`: the pass clock, the slot decision and the submit
+  at the end of the pass; the accounting that keeps trace reports out of the
+  mode-1 statistics (`0x29`, `0x2C`).
+- `Core/Src/usb_sof_sync.c`: SOF-placed UsbTx passes.
 - `Core/Src/capsense_core.c` (epochs, `capsense_trace_export_state()`),
   `capsense_uart.c` (receive stamp, latch at the take), `capsense_sim.c`,
   `input_snapshot.c`, `app_freertos.c` (the two hooks after the publishes).

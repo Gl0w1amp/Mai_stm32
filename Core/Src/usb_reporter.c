@@ -1028,6 +1028,8 @@ static void usb_reporter_touch_trace_submit(uint8_t game_path)
 	touch_trace_usb.stale_drop_count = (uint16_t)touch_hid_stats.stale_drop_count;
 	touch_trace_usb.touch_abort_count = (uint16_t)watchdog_stats.touch_abort_count;
 	touch_trace_usb.dropped_frames = touch_ep.dropped_frames;
+	touch_trace_usb.missed_collections = pass.missed_total;
+	touch_trace_usb.pass_flags = (uint8_t)(pass.synced | (pass.position << 1));
 	report = touch_trace_prepare_send(game_path, &touch_trace_usb);
 	if (report == NULL) {
 		return;
@@ -1270,6 +1272,30 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 		uint8_t touch_scan_enabled, uint8_t benchmark_quiet)
 {
 	uint8_t bus_reset;
+#if TOUCH_TRACE_ENABLE
+	uint8_t game_path = 0u;
+
+	if (debug_flag != 0u) {
+		game_path |= TOUCH_TRACE_PATH_DEBUG;
+		if (debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34) {
+			game_path |= TOUCH_TRACE_PATH_RAW_34;
+		}
+	}
+	if (heartbeat_active != 0u) {
+		game_path |= TOUCH_TRACE_PATH_HEARTBEAT;
+	}
+	if (touch_scan_enabled != 0u) {
+		game_path |= TOUCH_TRACE_PATH_TOUCH_SCAN;
+	}
+	if (benchmark_quiet != 0u) {
+		game_path |= TOUCH_TRACE_PATH_BENCHMARK_QUIET;
+	}
+	if (cdc_heartbeat_active != 0u) {
+		game_path |= TOUCH_TRACE_PATH_CDC_HEARTBEAT;
+	}
+	/* Before the slot decision: a change makes a STATUS due. */
+	touch_trace_note_game_path(game_path);
+#endif
 
 	usb_reporter_pass_clock(HAL_GetTick());
 	/* Only for its expiry latch: see usb_reporter_cdc_reader_active(). */
@@ -1317,26 +1343,6 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 	usb_reporter_cdc_service_endpoint();
 #if TOUCH_TRACE_ENABLE
 	if (touch_trace_slot_ok != 0u) {
-		uint8_t game_path = 0u;
-
-		if (debug_flag != 0u) {
-			game_path |= TOUCH_TRACE_PATH_DEBUG;
-			if (debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34) {
-				game_path |= TOUCH_TRACE_PATH_RAW_34;
-			}
-		}
-		if (heartbeat_active != 0u) {
-			game_path |= TOUCH_TRACE_PATH_HEARTBEAT;
-		}
-		if (touch_scan_enabled != 0u) {
-			game_path |= TOUCH_TRACE_PATH_TOUCH_SCAN;
-		}
-		if (benchmark_quiet != 0u) {
-			game_path |= TOUCH_TRACE_PATH_BENCHMARK_QUIET;
-		}
-		if (cdc_heartbeat_active != 0u) {
-			game_path |= TOUCH_TRACE_PATH_CDC_HEARTBEAT;
-		}
 		usb_reporter_touch_trace_submit(game_path);
 	}
 #endif

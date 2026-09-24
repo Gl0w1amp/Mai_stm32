@@ -69,7 +69,8 @@ host holds a touch trace lease (`0x2D`), trace reports (mode 2) take the idle
 slots of that window, submitted after every other IN transfer of the pass: with
 SOF-placed passes (see [Pass Timing](#pass-timing)) slots 2, 3 and 4 whenever
 one is waiting, 600 reports per second; with 1 ms passes slot 2, and slot 3
-when three or more are waiting. A host that
+when three or more are waiting. At a PSoC's ~317 frames per second the trace
+takes about 360 reports per second ([Touch Trace](touch-trace.md)). A host that
 polls the endpoint every frame sees the mode-1 reports at the same moments as
 without the lease. One that skips the poll right after a slot-4 report delays
 the next part 0 by a frame; the trace's STATUS report counts that

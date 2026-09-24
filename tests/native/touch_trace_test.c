@@ -345,7 +345,11 @@ static int skip_poll_after_slot3;		/* a trace report armed at elapsed 3 is colle
 static uint32_t late_touch_pass;		/* ...at this pass */
 
 /* PSoC model: frames every psoc_period ms (0 = silent), each physical channel
- * at 0xB000 plus noise, a touched physical channel 3000 counts higher. */
+ * at 0xB000 plus noise, a touched physical channel 3000 counts higher.
+ * psoc_bits12: a 12-bit scan shifted left by 4, as the PSoC sends it.
+ * psoc_values: the next frames' values, set by a case. */
+static int psoc_bits12;
+static const uint16_t *psoc_values;
 static uint32_t psoc_period;
 static uint32_t psoc_phase;
 static uint64_t touched_phys;
@@ -364,9 +368,20 @@ static uint32_t noise(void)
 static void psoc_emit(void)
 {
 	for (uint8_t ch = 0u; ch < CAPSENSE_CHANNEL_COUNT; ch++) {
-		uint32_t raw = 0xB000u + (noise() & 0x3Fu);
-		if (((touched_phys >> ch) & 1u) != 0u) {
-			raw += 3000u + (noise() & 0xFFu);
+		uint32_t raw;
+		if (psoc_values != NULL) {
+			raw = psoc_values[ch];
+		} else if (psoc_bits12 != 0) {
+			raw = 0xB00u + (noise() & 0x3u);
+			if (((touched_phys >> ch) & 1u) != 0u) {
+				raw += 187u + (noise() & 0xFu);
+			}
+			raw <<= 4;
+		} else {
+			raw = 0xB000u + (noise() & 0x3Fu);
+			if (((touched_phys >> ch) & 1u) != 0u) {
+				raw += 3000u + (noise() & 0xFFu);
+			}
 		}
 		capsense_rx_touch.channel_raw[ch] = (uint16_t)raw;
 	}
@@ -587,6 +602,8 @@ static void world_reset(uint32_t t0)
 	capsense_reset_runtime_state();
 	psoc_period = 30u;
 	psoc_phase = 0u;
+	psoc_bits12 = 0;
+	psoc_values = NULL;
 #ifdef TT_HAVE_TRACE
 	synced_passes = 0;
 	late_host = 0;
@@ -748,6 +765,7 @@ static void run_session(uint32_t ms)
 typedef struct {
 	uint32_t seq;
 	uint8_t have_a, have_b;
+	uint8_t via;		/* kind byte of the FRAME_P that carried it, 0x11 for A + B */
 	uint8_t a[64], b[64];
 } frame_rec_t;
 
@@ -776,6 +794,65 @@ static uint32_t cfg_count;
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v) { wr16(p, (uint16_t)v); wr16(p + 2, (uint16_t)(v >> 16)); }
+
+/* FRAME_P decoded so far, and the ones whose previous frame record was
+ * missing (docs/touch-trace.md "FRAME_P"). */
+static uint32_t frame_p_abs, frame_p_delta, frame_p_undecodable;
+
+/* A FRAME_P as the FRAME_A + FRAME_B it stands for, continuing prev (the
+ * complete frame record of frame_seq - 1). Fields a FRAME_P does not carry
+ * (send_us, publish delay, send_fn) are left 0; game_path is the last one a
+ * FRAME_B or STATUS carried. */
+static void frame_p_expand(frame_rec_t *f, const frame_rec_t *prev, const uint8_t *r,
+		uint8_t game_path)
+{
+	uint8_t shift = (uint8_t)((r[3] >> 3) & 7u);
+	int delta = (r[3] & 0x40u) != 0u;
+	uint16_t raw[34];
+
+	for (int k = 0; k < 17; k++) {
+		const uint8_t *g = &r[13 + 3 * k];
+		uint32_t field[2] = { (uint32_t)g[0] | ((uint32_t)(g[1] & 0x0Fu) << 8),
+				((uint32_t)g[1] >> 4) | ((uint32_t)g[2] << 4) };
+		for (int j = 0; j < 2; j++) {
+			int c = 2 * k + j;
+			uint16_t p = (c < 24) ? rd16(&prev->a[16 + 2 * c]) : rd16(&prev->b[16 + 2 * (c - 24)]);
+			if (delta) {
+				int32_t d = (field[j] >= 2048u) ? (int32_t)field[j] - 4096 : (int32_t)field[j];
+				raw[c] = (uint16_t)((int32_t)p + d * (1 << shift));
+			} else {
+				raw[c] = (uint16_t)(field[j] << shift);
+			}
+		}
+	}
+	memset(f->a, 0, 64u);
+	f->a[0] = 0x31u; f->a[1] = 1u; f->a[2] = 2u; f->a[3] = 0x10u; f->a[4] = r[4]; f->a[6] = 1u;
+	wr32(&f->a[8], f->seq);
+	for (int c = 0; c < 24; c++) {
+		wr16(&f->a[16 + 2 * c], raw[c]);
+	}
+	memcpy(f->b, prev->b, 64u);
+	f->b[3] = 0x11u;
+	f->b[4] = r[4];
+	wr32(&f->b[8], f->seq);
+	wr32(&f->b[12], 0u);
+	for (int c = 24; c < 34; c++) {
+		wr16(&f->b[16 + 2 * (c - 24)], raw[c]);
+	}
+	wr32(&f->b[36], rd32(&prev->b[36]) + rd16(&r[7]));
+	memcpy(&f->b[40], &r[9], 4u);
+	f->b[44] = (uint8_t)(r[3] & 3u);
+	wr16(&f->b[45], 0u);
+	f->b[50] = (uint8_t)(prev->b[50] & 0x83u);
+	wr16(&f->b[51], (uint16_t)(rd16(&prev->b[51]) + 1u));
+	wr32(&f->b[53], rd32(&prev->b[53]) + r[6]);
+	f->b[57] = game_path;
+	wr16(&f->b[62], 0u);
+	f->have_a = f->have_b = 1u;
+}
+
 static frame_rec_t *frame_slot(uint32_t seq)
 {
 	if ((frame_count == 0u) || (frames[frame_count - 1u].seq != seq)) {
@@ -795,6 +872,7 @@ static frame_rec_t *frame_slot(uint32_t seq)
 static int decode_trace(void)
 {
 	uint32_t kept = 0u;
+	uint8_t last_game_path = 0u;
 
 	if (frames == NULL) {
 		frames = calloc(MAX_RECS, sizeof(frame_rec_t));
@@ -802,6 +880,7 @@ static int decode_trace(void)
 		cfgs = calloc(MAX_RECS / 8u, sizeof(cfg_rec_t));
 	}
 	frame_count = ckpt_count = cfg_count = 0u;
+	frame_p_abs = frame_p_delta = frame_p_undecodable = 0u;
 	for (uint32_t i = 0u; i < captured_count; i++) {
 		const uint8_t *r = captured[i].data;
 		uint32_t seq;
@@ -810,9 +889,36 @@ static int decode_trace(void)
 		if ((captured[i].ep != EP_TOUCH) || (r[2] != 2u)) {
 			continue;
 		}
-		CHECK((r[0] == 0x31u) && (r[1] == 1u) && (r[5] == 0u) && (r[6] == 1u) && (r[7] == 0u));
 		kind = r[3];
+		if ((kind & 0x80u) != 0u) {
+			frame_rec_t *prev = (frame_count != 0u) ? &frames[frame_count - 1u] : NULL;
+			frame_rec_t *f;
+
+			CHECK((r[0] == 0x31u) && (r[1] == 1u) && (((kind >> 3) & 7u) <= 4u));
+			if ((prev == NULL) || (prev->have_a == 0u) || (prev->have_b == 0u) ||
+					(r[5] != (uint8_t)(prev->seq + 1u))) {
+				frame_p_undecodable++;
+				continue;
+			}
+			f = frame_slot(prev->seq + 1u);
+			CHECK(f != NULL);
+			prev = &frames[frame_count - 2u];
+			frame_p_expand(f, prev, r, last_game_path);
+			f->via = kind;
+			if ((kind & 0x40u) != 0u) {
+				frame_p_delta++;
+			} else {
+				frame_p_abs++;
+			}
+			continue;
+		}
+		CHECK((r[0] == 0x31u) && (r[1] == 1u) && (r[5] == 0u) && (r[6] == 2u) && (r[7] == 0u));
 		seq = rd32(&r[8]);
+		if (kind == 0x11u) {
+			last_game_path = r[57];
+		} else if (kind == 0x28u) {
+			last_game_path = r[60];
+		}
 		if ((kind == 0x10u) || (kind == 0x11u)) {
 			frame_rec_t *f = frame_slot(seq);
 			CHECK(f != NULL);
@@ -821,6 +927,7 @@ static int decode_trace(void)
 				memcpy(f->a, r, 64u);
 			} else {
 				f->have_b = 1u;
+				f->via = 0x11u;
 				memcpy(f->b, r, 64u);
 			}
 		} else if ((kind >= 0x30u) && (kind <= 0x35u)) {
@@ -1073,6 +1180,8 @@ static int replay_trace(uint32_t *spans_out, uint32_t *frames_out, uint32_t *ckp
 	*ckpt_matches_out = matches;
 	printf("R %u %u %u %u %u\n", (unsigned)spans, (unsigned)replayed, (unsigned)matches,
 			(unsigned)frame_count, (unsigned)uncovered);
+	printf("X frame_p %u %u %u\n", (unsigned)frame_p_abs, (unsigned)frame_p_delta,
+			(unsigned)frame_p_undecodable);
 	CHECK(uncovered == 0u);
 	return 0;
 }
@@ -1364,7 +1473,8 @@ static int case_lease_semantics(void)
 static int overload_config_during_loss;
 static int overload_rearm_during_loss;
 
-/* PSoC at 300 fps against the 400 trace slots per second. */
+/* PSoC at 500 fps against the 400 trace slots per second of the millisecond
+ * pass clock (with one-report frames, 300 fps would fit). */
 static void script_overload(uint32_t t)
 {
 	/* As Touch_Task left it: a loss waiting for its resumption. */
@@ -1403,7 +1513,7 @@ static void script_overload(uint32_t t)
 
 /* Frames per second of the overload case; a second argument overrides the
  * 300 (for measuring the trace yield at other rates by hand). */
-static uint32_t overload_fps = 300u;
+static uint32_t overload_fps = 500u;
 
 static int case_overload(void)
 {
@@ -1413,7 +1523,7 @@ static int case_overload(void)
 	world_reset(t0);
 	psoc_period = 0u;
 	for (uint32_t i = 0u; i < 5000u; i++) {
-		/* 300 fps: frames 3, 3 and 4 ms apart. */
+		/* 500 fps: a frame every 2 ms. */
 		if (((i * overload_fps) / 1000u) != (((i + 1u) * overload_fps) / 1000u)) {
 			psoc_emit();
 		}
@@ -1430,7 +1540,7 @@ static int case_overload(void)
 	CHECK(tt.frames_suppressed_total > 0u);
 	/* At the default rate a loss is pending at both moments; at a rate given
 	 * by hand the ring may keep up, and there is no loss to wait on. */
-	CHECK((overload_fps != 300u) || (overload_config_during_loss && overload_rearm_during_loss));
+	CHECK((overload_fps != 500u) || (overload_config_during_loss && overload_rearm_during_loss));
 	CHECK(replay_trace(&spans, &replayed, &matches) == 0);
 	CHECK((spans >= 10u) && (replayed >= 300u));
 	return 0;
@@ -1477,6 +1587,11 @@ static void script_publish(uint32_t t)
 	if (t == 5000u) {
 		touch_stall_until = tick + 900u;
 		touch_abort_refused_until = tick + 900u;
+	}
+	/* A touch on every other frame: deltas no FRAME_P encodes, so each
+	 * frame takes two reports and the last slot fills too. */
+	if ((t >= 5000u) && (t < 5300u)) {
+		touched_phys = (((t / 30u) & 1u) != 0u) ? (1ull << Flash.touch_sheet[5]) : 0u;
 	}
 	if ((t >= 5300u) && (t < 5800u)) {
 		psoc_period = 0u;
@@ -1576,6 +1691,10 @@ static void script_cfg(uint32_t t)
 		/* The ring fills (loss, then recovery); shorter than the 50 ms
 		 * in-flight watchdog, so no report is aborted. */
 		touch_stall_until = tick + 45u;
+	}
+	/* Two reports per frame through the stall (see script_publish). */
+	if ((t >= 4990u) && (t < 5050u)) {
+		touched_phys = (((t / 10u) & 1u) != 0u) ? (1ull << Flash.touch_sheet[5]) : 0u;
 	}
 }
 
@@ -1751,7 +1870,52 @@ static int case_lease_expiry_stops_the_stream(void)
 	return 0;
 }
 
-/* ---- SOF-placed passes --------------------------------------------------- */
+/* ---- SOF-placed passes and one-report frames ----------------------------- */
+
+/* PSoC at 333 fps sending 12-bit scans, SOF-placed passes: the trace gets
+ * slots 2, 3 and 4 and nearly every frame is one report, so every frame is
+ * recorded. The game path changes at 3 s (a STATUS goes out for it). */
+static void script_fast(uint32_t t)
+{
+	arg_heartbeat = (uint8_t)(t < 3000u);
+	touched_phys = 0u;
+	if (((t / 90u) % 3u) != 0u) {
+		touched_phys |= 1ull << Flash.touch_sheet[(t / 90u) % 34u];
+		touched_phys |= 1ull << Flash.touch_sheet[32u + ((t / 500u) & 1u)];
+	}
+	if ((t % 1000u) == 10u) {
+		lease(SERIAL_COMMAND_TRANSPORT_VENDOR_HID, 2u, (t == 10u) ? 2u : 1u, 64u);
+	}
+}
+
+static int case_synced_fast(void)
+{
+	const uint32_t t0 = 110000u;
+	uint32_t spans, replayed, matches;
+
+	world_reset(t0);
+	synced_passes = 1;
+	psoc_bits12 = 1;
+	psoc_period = 0u;
+	for (uint32_t i = 0u; i < 6000u; i++) {
+		if ((i % 3u) == 0u) {
+			psoc_emit();
+		}
+		run_pass(script_fast, t0);
+	}
+	for (uint32_t i = 0u; i < 100u; i++) {
+		run_pass(NULL, t0);
+	}
+	print_counters();
+	printf("X missed_total %u\n", (unsigned)pass.missed_total);
+	CHECK(invariants_ok());
+	CHECK(tt.ring_drop_total == 0u);
+	CHECK(replay_trace(&spans, &replayed, &matches) == 0);
+	CHECK(frame_count >= 1990u);		/* 2000 frames, a few before the lease */
+	CHECK(frame_p_abs * 10u > frame_count * 9u);
+	CHECK(pass.missed_total == 0u);
+	return 0;
+}
 
 /* The host polls inside the SOF-placed pass: every report waits a pass, and
  * after 1024 passes the passes move to the next position, once. */
@@ -1774,6 +1938,107 @@ static int case_pass_moves(void)
 	CHECK(late_host == 0);
 	CHECK(pass.missed_total > 500u);
 	CHECK(invariants_ok());
+	return 0;
+}
+
+/* Values at the edges of the two FRAME_P encodings, one frame each: which
+ * encoding each gets, and (tests/test_touch_trace.py) that every frame
+ * decodes to what the algorithm consumed. */
+#define EDGE_FRAMES 31u
+static uint16_t edge_values[CAPSENSE_CHANNEL_COUNT];
+static const uint8_t edge_expected[EDGE_FRAMES] = {
+	0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u, 0xA0u,	/* ABS12 << 4 */
+	0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u,	/* ABS12 */
+	0x11u,		/* 30000 after ~120: fits neither */
+	0xC0u, 0xC0u,	/* DELTA12 +2047, -2048 */
+	0x11u,		/* +2048 */
+	0x11u,		/* multiples of 4 above 16383, after odd values */
+	0xD0u, 0xD0u,	/* DELTA12 << 2: +2047, -2048 */
+	0xA0u,		/* all zero */
+	0xA0u,		/* 0xFFF0 */
+	0xC0u,		/* 0xFFFF: +15 */
+	0x80u,		/* 1 */
+};
+
+static void edge_frame(uint32_t k)
+{
+	for (uint8_t c = 0u; c < CAPSENSE_CHANNEL_COUNT; c++) {
+		uint32_t v;
+		if (k < 10u) {
+			v = 0x1000u + 16u * c;
+		} else if (k < 20u) {
+			v = 100u + c + k;
+		} else if (k < 24u) {
+			v = 30000u + c;
+			if (c == 0u) {
+				v = (k == 20u) ? 30000u : (k == 21u) ? 32047u : (k == 22u) ? 29999u : 32047u;
+			}
+		} else if (k < 27u) {
+			v = 40000u + 4u * c;
+			if ((c == 5u) && (k > 24u)) {
+				v = (k == 25u) ? (40020u + 4u * 2047u) : (40020u + 4u * 2047u - 4u * 2048u);
+			}
+		} else if (k == 27u) {
+			v = 0u;
+		} else if (k == 28u) {
+			v = 0xFFF0u;
+		} else if (k == 29u) {
+			v = 0xFFFFu;
+		} else {
+			v = 1u;
+		}
+		edge_values[c] = (uint16_t)v;
+	}
+}
+
+static void script_edges(uint32_t t)
+{
+	arg_heartbeat = 1u;
+	if ((t % 1000u) == 10u) {
+		lease(SERIAL_COMMAND_TRANSPORT_VENDOR_HID, 2u, (t == 10u) ? 2u : 1u, 0u);
+	}
+}
+
+static int case_frame_p_edges(void)
+{
+	const uint32_t t0 = 130000u;
+	uint32_t spans, replayed, matches;
+	uint32_t first = 0u;
+
+	world_reset(t0);
+	synced_passes = 1;
+	psoc_period = 0u;
+	for (uint32_t i = 0u; i < 1500u; i++) {
+		if ((i % 5u) == 0u) {
+			uint32_t k = (i / 5u) - 40u;
+			if ((i >= 200u) && (k < EDGE_FRAMES)) {
+				if (k == 0u) {
+					first = tt.frame_seq + 1u;
+				}
+				edge_frame(k);
+				psoc_values = edge_values;
+			} else {
+				psoc_values = NULL;
+			}
+			psoc_emit();
+		}
+		run_pass(script_edges, t0);
+	}
+	print_counters();
+	CHECK(invariants_ok());
+	CHECK(first != 0u);
+	CHECK(replay_trace(&spans, &replayed, &matches) == 0);
+	for (uint32_t k = 0u; k < EDGE_FRAMES; k++) {
+		const frame_rec_t *f = frame_at(first + k);
+		CHECK(f != NULL);
+		uint8_t via = ((f->via & 0x80u) != 0u) ? (uint8_t)(f->via & 0xFCu) : f->via;
+		if (via != edge_expected[k]) {
+			fprintf(stderr, "edge frame %u: via %02x, expected %02x\n", (unsigned)k,
+					f->via, edge_expected[k]);
+			return 1;
+		}
+	}
+	printf("X edge_first %u\n", (unsigned)first);
 	return 0;
 }
 
@@ -1826,7 +2091,9 @@ int main(int argc, char **argv)
 	case 12: return case_checkpoint_remap();
 	case 13: return case_sim_flags();
 	case 14: return case_lease_expiry_stops_the_stream();
+	case 15: return case_synced_fast();
 	case 16: return case_pass_moves();
+	case 17: return case_frame_p_edges();
 	case 18: return case_session_synced_no_lease();
 #endif
 	default:

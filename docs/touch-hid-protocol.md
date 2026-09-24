@@ -27,10 +27,11 @@ touch sample as complete after receiving both parts.
 **Hosts MUST dispatch on byte 2 (`mode`) and ignore modes they do not know.**
 Mode `1` is the touch-strength stream below. Mode `2` is the
 [touch trace](touch-trace.md): reports with the same report ID, sent in the
-idle slots of the 5 ms window while a host holds a trace lease (command
-`0x2D`). A trace report has `0x00` in bytes 5 and 7, so a reader that checks
-`part_count == 2` or `value_count != 0` rejects it too; one that checks nothing
-would read trace bytes as touch values. Without a lease no mode-2 report is sent.
+idle slots of the 5-frame window while a host holds a trace lease (command
+`0x2D`). Most trace reports also have `0x00` in bytes 5 and 7, but the
+one-report frames (FRAME_P) do not, so only the mode byte tells them apart; a
+reader that checks nothing would read trace bytes as touch values. Without a
+lease no mode-2 report is sent.
 
 ## Report Layout
 
