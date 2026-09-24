@@ -916,7 +916,8 @@ def _assemble(source, index, reports):
             seg.publishes.append(report)
         elif kind == STATUS:
             seg.statuses.append(report)
-            game_path = report.fields["game_path"]
+            # A format-1 STATUS carries no game path: the FRAME_B's stands.
+            game_path = report.fields.get("game_path", game_path)
             if seg.boot_id is None:
                 seg.boot_id = report.fields["boot_id"]
             if seg.us_base is None:

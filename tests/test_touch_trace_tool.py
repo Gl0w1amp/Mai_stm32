@@ -1333,6 +1333,31 @@ class FormatOneTests(unittest.TestCase):
         self.assertEqual((rep2.trace_format, rep2.fields["game_path"], rep2.fields["sof_synced"],
                           rep2.fields["missed_collections"]), (2, 0x04, 1, 7))
 
+    @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+    def test_a_format_1_capture_still_validates(self):
+        """A bench capture of the first trace firmware: every report in format
+        1, STATUS without 60..63. It assembles and replays as before, the game
+        path coming from FRAME_B alone."""
+        truth = synth.generate(synth.Scenario(frames=400, second_boot_frames=0), working_engine())
+        records = []
+        for host_ns, report in truth.records:
+            report = bytearray(report)
+            if tio.report_mode(report) == tio.MODE_TRACE and not report[3] & tio.FRAME_P:
+                report[6] = 1
+                if report[3] == tio.STATUS:
+                    report[60:64] = bytes(4)
+            records.append((host_ns, bytes(report)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "format1.mtrc.gz"
+            tio.write_bench_capture(path, truth.header, records)
+            capture = tio.read_bench_capture(path)
+        v = val.validate(capture)
+        replay = [c for c in v.checks if c.name == "replay"]
+        self.assertTrue(replay and all(c.status == val.PASS for c in replay), v.checks)
+        statuses = [r for boot in capture.reports.values() for r in boot if r.kind == tio.STATUS]
+        self.assertTrue(statuses)
+        self.assertTrue(all("game_path" not in r.fields for r in statuses))
+
 
 if __name__ == "__main__":
     unittest.main()
