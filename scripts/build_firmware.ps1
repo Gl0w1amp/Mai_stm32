@@ -74,12 +74,16 @@ $ToolBin = Split-Path $Gcc -Parent
 $MakeBin = Split-Path $Make -Parent
 $env:Path = "$ToolBin;$MakeBin;$env:Path"
 
-if (-not $NoVersionUpdate) {
-    Invoke-Checked "powershell.exe" @(
-        "-ExecutionPolicy", "Bypass",
-        "-File", (Join-Path $PSScriptRoot "update_version.ps1")
-    ) $RepoRoot
+$VersionArgs = @(
+    "-ExecutionPolicy", "Bypass",
+    "-File", (Join-Path $PSScriptRoot "update_version.ps1")
+)
+if ($NoVersionUpdate) {
+    # The version stays, but FW_ALGO_HASH and FW_DIRTY must name the source
+    # being compiled: a touch trace replay trusts them (docs/touch-trace.md).
+    $VersionArgs += "-IdentityOnly"
 }
+Invoke-Checked "powershell.exe" $VersionArgs $RepoRoot
 
 if (-not $NoClean) {
     Invoke-Checked $Make @("-C", $Configuration, "clean") $RepoRoot

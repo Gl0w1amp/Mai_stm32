@@ -178,8 +178,15 @@ Id flags: bit 0 the tree was dirty, bit 1 SIM build, bit 2 `FW_ALGO_HASH`
 present, bit 3 version string truncated, bit 4 dirty flag present.
 `FW_ALGO_HASH` is the first 8 hex digits of `git hash-object
 Core/Src/capsense_core.c` at build time (`scripts/update_version.ps1`, the CI
-version step); it names the algorithm source even of a dirty build. A CubeIDE
-build with an older `app_version.h` lacks it, and the flags say so.
+version step); it names the algorithm source even of a dirty build.
+`build_firmware.ps1 -NoVersionUpdate` keeps the version, git hash and build
+time but still rewrites `FW_ALGO_HASH` and `FW_DIRTY` (`update_version.ps1
+-IdentityOnly`), and counts the build as dirty when the kept header names
+another commit than the one built. A CubeIDE build compiles whatever
+`app_version.h` holds: an older header lacks the two values and the flags say
+so, but one left over from another build names a source this image may not
+have. So a replay trusts `FW_ALGO_HASH` only when it resolves to a blob of
+`capsense_core.c` in the repository.
 
 Sync reason: bit 0 lease start, bit 1 resync (`op=2`), bit 2 config change;
 `0` for the periodic CFG. Bits 3..7 are never set. A loss is never a reason:

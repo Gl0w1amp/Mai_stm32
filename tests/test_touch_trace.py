@@ -802,6 +802,57 @@ class TouchTraceSourceTests(unittest.TestCase):
             self.assertIn(f"#define FW_ALGO_HASH 0x{blob[:8]}u", header)
             self.assertRegex(header, r"#define FW_DIRTY [01]u")
 
+    def test_a_kept_version_still_names_the_source_being_built(self):
+        # build_firmware.ps1 -NoVersionUpdate keeps the version header, but an
+        # image that carries a stale FW_ALGO_HASH marked present (and a CRC)
+        # would name a capsense_core.c it was not built from.
+        pwsh = shutil.which("powershell") or shutil.which("pwsh")
+        if pwsh is None or os.environ.get("FW_TEST_REV"):
+            self.skipTest("PowerShell not available (or testing a committed revision)")
+        self.assertRegex(source("scripts/build_firmware.ps1"),
+                         r"(?s)if \(\$NoVersionUpdate\) \{.*?-IdentityOnly")
+        blob = subprocess.check_output(["git", "hash-object", "Core/Src/capsense_core.c"],
+                                       cwd=ROOT, text=True).strip()
+        head = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, text=True).strip()
+        kept = ('#ifndef APP_VERSION_H\n#define APP_VERSION_H\n\n#define FIRMWARE_VERSION "v9.8.7-kept"\n'
+                '#define FW_VER_MAJOR 9\n#define FW_VER_MINOR 8\n#define FW_VER_PATCH 7\n'
+                '#define FW_GIT_HASH "{hash}"\n#define FW_BUILD_TIME "2020-01-01 00:00"\n'
+                '{identity}\n#endif // APP_VERSION_H\n')
+        cases = (
+            # A stale identity and another commit's hash: renamed, dirty.
+            (kept.format(hash="0badc0de", identity="#define FW_ALGO_HASH 0xdc41d033u\n#define FW_DIRTY 0u\n"),
+             "1"),
+            # A header from before the identity existed: added.
+            (kept.format(hash="0badc0de", identity=""), "1"),
+            # Kept from this very commit: dirty only if the tree is.
+            (kept.format(hash=head, identity="#define FW_ALGO_HASH 0x00000000u\n#define FW_DIRTY 1u\n"),
+             None),
+        )
+        for before, dirty in cases:
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp, "scripts")
+                scripts.mkdir()
+                (Path(tmp, "Core/Inc")).mkdir(parents=True)
+                (Path(tmp, "Core/Src")).mkdir(parents=True)
+                shutil.copy(ROOT / "scripts/update_version.ps1", scripts)
+                shutil.copy(ROOT / "Core/Src/capsense_core.c", Path(tmp, "Core/Src"))
+                Path(tmp, "Core/Inc/app_version.h").write_text(before)
+                proc = subprocess.run([pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                       str(scripts / "update_version.ps1"), "-IdentityOnly"], cwd=ROOT,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                header = Path(tmp, "Core/Inc/app_version.h").read_text()
+                for line in before.splitlines():
+                    if line.startswith(("#define FIRMWARE_VERSION", "#define FW_VER_", "#define FW_GIT_HASH",
+                                        "#define FW_BUILD_TIME")):
+                        self.assertIn(line, header)
+                self.assertEqual(header.count("#define FW_ALGO_HASH"), 1, header)
+                self.assertEqual(header.count("#define FW_DIRTY"), 1, header)
+                self.assertIn(f"#define FW_ALGO_HASH 0x{blob[:8]}u", header)
+                self.assertRegex(header, r"#define FW_DIRTY [01]u\s+#endif")
+                if dirty is not None:
+                    self.assertIn(f"#define FW_DIRTY {dirty}u", header)
+
 
 class MonitorTests(unittest.TestCase):
     """scripts/touch_hid_monitor.py --trace, offline: the lease frames it

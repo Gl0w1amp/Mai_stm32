@@ -1,3 +1,10 @@
+param(
+    # Keep the version, git hash and build time of an existing app_version.h
+    # (build_firmware.ps1 -NoVersionUpdate) but still name the source being
+    # built: those two lines describe the compile, not the release.
+    [switch]$IdentityOnly
+)
+
 $version = git describe --tags --always --dirty
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Git command failed. Using default version."
@@ -36,6 +43,51 @@ if (($LASTEXITCODE -eq 0) -and ($algoHash -match "^[0-9a-f]{40}$")) {
 $dirty = 0
 if ($version -match "-dirty$") { $dirty = 1 }
 
+$headerPath = Join-Path $PSScriptRoot "..\Core\Inc\app_version.h"
+
+if ($IdentityOnly -and (Test-Path $headerPath)) {
+    $lines = @(Get-Content -Path $headerPath)
+    # The kept header names another commit than the one being built: the
+    # image is not that commit, so it counts as dirty.
+    $keptHash = $null
+    foreach ($line in $lines) {
+        if ($line -match '^#define FW_GIT_HASH "([^"]*)"') { $keptHash = $matches[1] }
+    }
+    if ($keptHash -ne $gitHash) { $dirty = 1 }
+    $dirtyDefine = "#define FW_DIRTY ${dirty}u"
+
+    $out = New-Object System.Collections.Generic.List[string]
+    $placed = $false
+    foreach ($line in $lines) {
+        if (($line -match '^#define FW_ALGO_HASH\b') -or ($line -match '^/\* FW_ALGO_HASH unavailable') -or
+                ($line -match '^#define FW_DIRTY\b')) {
+            if (-not $placed) {
+                $out.Add($algoDefine)
+                $out.Add($dirtyDefine)
+                $placed = $true
+            }
+            continue
+        }
+        # A header from before the identity existed gets it before #endif.
+        if ((-not $placed) -and ($line -match '^#endif')) {
+            $out.Add($algoDefine)
+            $out.Add($dirtyDefine)
+            $out.Add("")
+            $placed = $true
+        }
+        $out.Add($line)
+    }
+    if (-not $placed) {
+        throw "$headerPath has no #endif; regenerate it without -IdentityOnly"
+    }
+    Set-Content -Path $headerPath -Value $out -Encoding ASCII
+    Write-Host "Updated the build identity in app_version.h (version kept): $algoDefine, FW_DIRTY ${dirty}"
+    exit 0
+}
+if ($IdentityOnly) {
+    Write-Host "No app_version.h to keep; writing a full one."
+}
+
 $headerContent = @"
 #ifndef APP_VERSION_H
 #define APP_VERSION_H
@@ -52,6 +104,5 @@ $algoDefine
 #endif // APP_VERSION_H
 "@
 
-$headerPath = Join-Path $PSScriptRoot "..\Core\Inc\app_version.h"
 Set-Content -Path $headerPath -Value $headerContent -Encoding ASCII
 Write-Host "Updated app_version.h with version: $version"
