@@ -23,10 +23,10 @@ tests/native/touch_trace_capture_test.c covers the capture side (ISR stamp,
 take-lock latch, simulator stamp).
 
 FW_TEST_REV=<rev> builds the "current" side from that revision. Measured on
-662da98: 33 of 38 fail or error. The no-lease byte identity passes (it then
-compares the base with itself), so do the size gate (no delta) and the two
-monitor tests that load the working-tree script; the version-script test
-skips.
+662da98: 33 of 40 fail (28) or error (5). The no-lease byte identity passes
+(it then compares the base with itself), so do the size pin (no delta) and the
+two monitor tests that load the working-tree script; the two version-script
+tests skip and the spec flash gate stays an expected failure.
 """
 import os
 import re
@@ -951,13 +951,22 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
             "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_CUSTOM/Inc",
             "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_VENDOR/Inc",
             "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_TOUCH/Inc")
-# Budget of the trace against BASE_REV, summed over the objects it touches,
-# with the Release flags (docs/touch-trace.md "Cost"). The design estimated
-# 2.35 KB and gated 2.8 KB; the module as built measures about 3.3 KB of
-# flash (image delta 3304 B at 662da98 + this change) and 0.97 KB of RAM. The
-# gate sits just above that so growth is a deliberate decision.
-FLASH_GATE = 3400
-BSS_GATE = 1200
+# Cost of the trace against BASE_REV, summed over the objects it touches, with
+# the Release flags (docs/touch-trace.md "Cost"). The spec's gate (final_spec
+# section 1.2, P2 test 18) is 2.8 KB of flash and 1.2 KB of .bss. The .bss part
+# is met. The flash part is NOT: the module measures 3306 B here (image delta
+# 3304 B, GNU Tools for STM32 13.3.rel1). Amending the spec gate or trimming
+# the module is the owner's decision and has not been made. Until then:
+# - the spec's flash gate stays below as an expected failure, so every run
+#   reports it, and trimming below it turns into an unexpected success that
+#   fails the run until this is updated;
+# - FLASH_PIN holds the measured size, so any growth fails. Its 34 bytes over
+#   the measurement are for other GCC 13 builds (CI uses Ubuntu's); they are
+#   no budget.
+SPEC_FLASH_GATE = 2800
+SPEC_BSS_GATE = 1200
+FLASH_MEASURED = 3306
+FLASH_PIN = FLASH_MEASURED + 34
 
 
 def arm_tool(name):
@@ -972,7 +981,10 @@ def arm_tool(name):
 
 
 class SizeGateTests(unittest.TestCase):
-    def objects_size(self, tree):
+    delta = None        # (flash, .bss) of the tree under test over BASE_REV
+
+    @staticmethod
+    def objects_size(tree):
         gcc, size = arm_tool("arm-none-eabi-gcc"), arm_tool("arm-none-eabi-size")
         text = bss = 0
         for name in CHANGED_SOURCES:
@@ -987,14 +999,15 @@ class SizeGateTests(unittest.TestCase):
                                    f"-I{tree / 'Core/Inc'}", *[f"-I{ROOT / d}" for d in INCLUDES],
                                    "-o", str(obj)],
                                   capture_output=True, text=True, timeout=120)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertNotIn("warning", proc.stderr, proc.stderr)
+            if proc.returncode != 0 or "warning" in proc.stderr:
+                raise AssertionError(f"{name}: {proc.stderr}")
             out = subprocess.check_output([size, str(obj)], text=True).splitlines()[-1].split()
             text += int(out[0]) + int(out[1])
             bss += int(out[2])
         return text, bss
 
-    def tree_at(self, root, rev):
+    @staticmethod
+    def tree_at(root, rev):
         files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", rev, "Core"], cwd=ROOT,
                                         text=True).split()
         wanted = [f for f in files if f.startswith("Core/Inc/") or (f.startswith("Core/Src/") and
@@ -1004,15 +1017,16 @@ class SizeGateTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(subprocess.check_output(["git", "show", f"{rev}:{f}"], cwd=ROOT))
 
-    def test_trace_fits_the_flash_and_ram_gate(self):
+    @classmethod
+    def setUpClass(cls):
         if arm_tool("arm-none-eabi-gcc") is None or arm_tool("arm-none-eabi-size") is None:
-            self.skipTest("arm-none-eabi toolchain not found")
+            raise unittest.SkipTest("arm-none-eabi toolchain not found")
         with tempfile.TemporaryDirectory() as tmp:
             base, current = Path(tmp, "base"), Path(tmp, "current")
-            self.tree_at(base, BASE_REV)
+            cls.tree_at(base, BASE_REV)
             rev = os.environ.get("FW_TEST_REV")
             if rev:
-                self.tree_at(current, rev)
+                cls.tree_at(current, rev)
             else:
                 shutil.copytree(ROOT / "Core/Inc", current / "Core/Inc")
                 (current / "Core/Src").mkdir(parents=True)
@@ -1023,12 +1037,24 @@ class SizeGateTests(unittest.TestCase):
                        '#define FW_ALGO_HASH 0x00000000u\n#define FW_DIRTY 0u\n')
             for tree in (base, current):
                 (tree / "Core/Inc/app_version.h").write_text(version)
-            base_text, base_bss = self.objects_size(base)
-            cur_text, cur_bss = self.objects_size(current)
-        print(f"\ntouch trace size: flash +{cur_text - base_text} B, .bss +{cur_bss - base_bss} B")
-        self.assertLessEqual(cur_text - base_text, FLASH_GATE)
-        self.assertLessEqual(cur_bss - base_bss, BSS_GATE)
+            base_text, base_bss = cls.objects_size(base)
+            cur_text, cur_bss = cls.objects_size(current)
+        cls.delta = (cur_text - base_text, cur_bss - base_bss)
+        print(f"\ntouch trace size: flash +{cls.delta[0]} B (spec gate {SPEC_FLASH_GATE}, pinned at "
+              f"{FLASH_PIN}), .bss +{cls.delta[1]} B (spec gate {SPEC_BSS_GATE})")
 
+    def test_trace_does_not_grow_past_its_measured_size(self):
+        self.assertLessEqual(self.delta[0], FLASH_PIN)
+        self.assertLessEqual(self.delta[1], SPEC_BSS_GATE)
+
+    @unittest.expectedFailure
+    def test_trace_fits_the_spec_flash_gate(self):
+        # Fails until the owner amends the gate or the module is trimmed (see
+        # SPEC_FLASH_GATE above). A committed revision measured with
+        # FW_TEST_REV may be the base itself (no delta): not this question.
+        if os.environ.get("FW_TEST_REV"):
+            raise AssertionError("not measured against a committed revision")
+        self.assertLessEqual(self.delta[0], SPEC_FLASH_GATE)
 
 if __name__ == "__main__":
     unittest.main()

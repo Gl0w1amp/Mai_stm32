@@ -337,9 +337,15 @@ game expected and received; see the `[Utils.InputTrace]` description there.
 
 3.3 KB of flash (3304 bytes on top of v1.7.0-beta.2) and 968 bytes of RAM (a
 ring of 8 reports, the checkpoint staging and one report buffer); no heap, no
-USB packet memory, no descriptor change. Touch_Task spends a few microseconds per frame after the publish;
-UsbTx_Task one or two per trace report, at the end of its pass. Building with
-`TOUCH_TRACE_ENABLE=0` removes it all, `0x2D` included.
+USB packet memory, no descriptor change. Touch_Task spends a few microseconds
+per frame after the publish; UsbTx_Task one or two per trace report, at the end
+of its pass. Building with `TOUCH_TRACE_ENABLE=0` removes it all, `0x2D`
+included.
+
+The design gated the trace at 2.8 KB of flash and 1.2 KB of RAM. RAM is within
+it; flash is not, by about 500 bytes, and whether to raise the gate or trim the
+module is still open. `tests/test_touch_trace.py` reports the 2.8 KB gate as an
+expected failure and fails on any growth past the measured size.
 
 ## Source and tests
 
