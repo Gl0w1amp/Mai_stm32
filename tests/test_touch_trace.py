@@ -18,7 +18,7 @@ tests/native/touch_trace_capture_test.c covers the capture side (ISR stamp,
 take-lock latch, simulator stamp).
 
 FW_TEST_REV=<rev> builds the "current" side from that revision. Measured on
-662da98: 32 of 37 fail or error. The no-lease byte identity passes (it then
+662da98: 33 of 38 fail or error. The no-lease byte identity passes (it then
 compares the base with itself), so do the size gate (no delta) and the two
 monitor tests that load the working-tree script; the version-script test
 skips.
@@ -528,6 +528,10 @@ class SlotTimingTests(TraceCase):
 class LeaseTests(TraceCase):
     def test_lease_semantics(self):
         self.run_ok(5)
+
+    def test_a_dead_holder_or_a_stop_ends_the_stream(self):
+        # 3 s after the last refresh, or at op=0: the queue drains, no STATUS.
+        self.run_ok(14)
 
     def test_boot_id_changes_with_the_boot_only(self):
         run = self.run_ok(9)

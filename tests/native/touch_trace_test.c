@@ -1614,6 +1614,87 @@ static int case_sim_flags(void)
 	CHECK(invariants_ok());
 	return 0;
 }
+
+/* A holder that dies without op=0: the trace stops 3 s after its last
+ * refresh; what is queued drains, no STATUS follows. An op=0 stops it at
+ * once. */
+static uint32_t last_refresh_t;
+static int refresh_until_t;
+
+static void script_holder_dies(uint32_t t)
+{
+	arg_heartbeat = 1u;
+	touched_phys = (((t / 90u) % 2u) != 0u) ? (1ull << Flash.touch_sheet[3]) : 0u;
+	if (((t % 1000u) == 10u) && ((int)t < refresh_until_t)) {
+		lease(SERIAL_COMMAND_TRANSPORT_VENDOR_HID, 2u, (t == 10u) ? 2u : 1u, 16u);
+		last_refresh_t = t;
+	}
+}
+
+static int trace_submits_after(uint32_t tick_from, uint32_t *last_tick, uint32_t *status_after)
+{
+	int n = 0;
+
+	*last_tick = 0u;
+	*status_after = 0u;
+	for (uint32_t i = 0u; i < captured_count; i++) {
+		const capture_t *c = &captured[i];
+		if ((c->ep == EP_TOUCH) && (c->data[2] == 2u)) {
+			if (c->tick >= tick_from) {
+				n++;
+				if (c->data[3] == 0x28u) {
+					(*status_after)++;
+				}
+			}
+			*last_tick = c->tick;
+		}
+	}
+	return n;
+}
+
+static int case_lease_expiry_stops_the_stream(void)
+{
+	const uint32_t t0 = 120000u;
+	uint32_t last_tick, status_after;
+	int after;
+
+	quiet_output = 1;
+	world_reset(t0);
+	psoc_period = 10u;
+	refresh_until_t = 2500;
+	for (uint32_t i = 0u; i < 8000u; i++) {
+		run_pass(script_holder_dies, t0);
+	}
+	/* Last refresh at t=2010: live until 5010, then at most the queue. */
+	CHECK(last_refresh_t == 2010u);
+	after = trace_submits_after(t0 + last_refresh_t + 3000u, &last_tick, &status_after);
+	CHECK(after <= 8 + 6);
+	CHECK(status_after == 0u);
+	CHECK(last_tick < t0 + last_refresh_t + 3000u + 50u);
+	CHECK(tt.lease_armed == 0u);
+
+	/* op=0 from a tool: nothing new is recorded from the next frame on. */
+	world_reset(t0);
+	refresh_until_t = 100000;
+	for (uint32_t i = 0u; i < 1500u; i++) {
+		run_pass(script_holder_dies, t0);
+	}
+	lease(SERIAL_COMMAND_TRANSPORT_VENDOR_HID, 2u, 0u, 0u);
+	{
+		uint32_t stop_tick = tick;
+		uint32_t frames = tt.frame_seq;
+		for (uint32_t i = 0u; i < 200u; i++) {
+			run_pass(NULL, t0);
+		}
+		CHECK(tt.frame_seq > frames);	/* frames still counted */
+		after = trace_submits_after(stop_tick + 1u, &last_tick, &status_after);
+		CHECK(after <= 8 + 6);
+		CHECK(status_after == 0u);
+		CHECK(last_tick < stop_tick + 60u);
+	}
+	CHECK(invariants_ok());
+	return 0;
+}
 #endif
 
 int main(int argc, char **argv)
@@ -1642,6 +1723,7 @@ int main(int argc, char **argv)
 	case 11: return case_cfg_records();
 	case 12: return case_checkpoint_remap();
 	case 13: return case_sim_flags();
+	case 14: return case_lease_expiry_stops_the_stream();
 #endif
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
