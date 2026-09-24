@@ -739,20 +739,43 @@ before and after every step and keep the raw replies with the notes.
 
 **Touch trace**
 
+Bench run 2026-09-24 without a PSoC, on the SIM image (200 fps) and a 33 fps
+SIM image (`build_firmware.ps1 -SimTouch -SimFrameIntervalMs 30`); what it
+covered is noted in italics. Every item still needs a board with a PSoC.
+
 - [ ] `touch_hid_monitor.py --trace` for 30 minutes with no game: the summary
       shows no `trace_seq` or frame gaps, FRAME_B at the PSoC's rate (about 33
       per second, about 5 in slow scan), a STATUS each second with
-      `mode1_deferred` 0, and one SYNC frame at the start. Note the rate.
+      `mode1_deferred` 0, and one SYNC frame at the start. Note the rate and the
+      RECORDS_LOST count (host phase bands, see
+      [Touch Trace](touch-trace.md#recording-rules)). *33 fps SIM: no gaps, 33
+      FRAME_B/s, `mode1_deferred` 0, 26 losses (34 of 59,955 frames), the tool
+      replayed every recorded frame and all 922 checkpoints exactly.*
 - [ ] `0x29` and `0x2C` read with no IO DLL, with and without a lease running:
-      the same counters move at the same rate.
+      the same counters move at the same rate. *SIM: `not_ready_retry` about 7 %
+      of frames either way, every other counter 0.*
 - [ ] Setup A (Affine_IO v1.1.2 reading MI_05) with the monitor holding a lease:
       Affine's touch rate is unchanged, touch works in the game, STATUS keeps
       `mode1_deferred` at 0. Repeat with Affine_IO v1.2.0 (MI_01), with the game
-      on the COM port, and with the Hub's touch view open.
+      on the COM port, and with the Hub's touch view open. *SIM, no game: a
+      second MI_05 reader (hidapi) next to the monitor received the identical
+      11,291 trace reports and every mode-1 frame, so each handle gets its own
+      copy; `bench_usb_transport.py` passes 14/14 under a lease.*
 - [ ] Kill the monitor (Task Manager, no `op=0`): the mode-2 reports stop within
-      3 s.
+      3 s. *SIM: 2.6 s after the kill; a holder that stops refreshing: 3.06 s
+      after its last write.*
 - [ ] Unplug and replug the board during a capture: the capture continues after
-      the replug with a new `boot_id` in STATUS and a new SYNC frame.
+      the replug with a new `boot_id` in STATUS and a new SYNC frame. *SIM, with
+      `RESET` (`0x10`) instead of a replug: reopened after 2 s, new `boot_id`,
+      two boot segments that both replay exactly.*
+- [ ] A threshold or sheet write (`0x06`, `0x08`) during a capture: a CONFIG
+      sync point (`sync_reason` 4) and an exact replay across it; the device
+      clock steps back by the flash stall and the tool's clock fit splits there.
+      *SIM: two `0x06` writes, replay exact with 2 config changes, each write
+      cost about 21 ms of device clock and a 26 ms MI_05 pause, no mode-1 frame
+      lost.*
+- [ ] With no PSoC (normal image): a lease gives STATUS only, link flags 0 and
+      no FRAME; AquaMai's source reports "link down". *Done.*
 
 **Command transports**
 
