@@ -383,5 +383,10 @@ expected failure and fails on any growth past the measured size.
   `capsense_uart.c` (receive stamp, latch at the take), `capsense_sim.c`,
   `input_snapshot.c`, `app_freertos.c` (the two hooks after the publishes).
 - `scripts/check_fma_operands.py`: S1, see [Replay identity](#replay-identity).
+- `tools/touch_trace/`: the offline tool that validates a capture (bench file
+  or AquaMai session), replays `capsense_core.c` bit for bit, fits the clocks,
+  joins the game side and runs what-ifs; see its
+  [README](../tools/touch_trace/README.md).
 - `tests/test_touch_trace.py`, `tests/test_check_fma_operands.py`: see [Runtime
-  recovery, host tests](runtime-recovery.md#host-tests).
+  recovery, host tests](runtime-recovery.md#host-tests);
+  `tests/test_capsense_replay.py`, `tests/test_touch_trace_tool.py`: the tool.
