@@ -15,6 +15,7 @@
 #include "serial_protocol.h"
 #include "byte_pack.h"
 #include "task.h"
+#include "touch_trace.h"
 #include "usbd_cdc_acm_if.h"
 #include "usbd_desc.h"
 #include "usbd_hid_custom_if.h"
@@ -53,6 +54,16 @@
 #define USB_TOUCH_REPORT_FLAG_DELTA 0x01u
 #define USB_TOUCH_REPORT_FLAG_LOGICAL_ORDER 0x02u
 #define USB_TOUCH_REPORT_FLAG_TOUCH_BITS_VALID 0x04u
+/* Touch trace reports (mode 2) take only slots of the 5 ms mode-1 window
+ * that mode 1 leaves idle: part 0 goes at elapsed 0, part 1 normally at 1.
+ * Slot 2 serves any backlog; slot 3 only a backlog this deep (sync points,
+ * checkpoints, PSoC rates above ~100 fps), since a report armed there and one
+ * skipped host poll can delay the next part 0 by a pass. Building with
+ * LAST_SLOT_MS 2 gives up slot 3 (~90 fps of trace at most). */
+#ifndef USB_TOUCH_TRACE_LAST_SLOT_MS
+#define USB_TOUCH_TRACE_LAST_SLOT_MS 3u
+#endif
+#define USB_TOUCH_TRACE_SLOT3_MIN_BACKLOG 3u
 
 typedef struct {
 	uint16_t len;
@@ -160,6 +171,16 @@ static usb_in_gate_t touch_hid_gate = {1u, 0u, 0u};
  * a reset racing an increment can at worst be lost, like the stats beside it. */
 static usb_reporter_watchdog_stats_t watchdog_stats = {0};
 static volatile uint8_t usb_bus_reset_pending = 0u;
+#if TOUCH_TRACE_ENABLE
+/* The touch trace shares the touch endpoint with mode 1. All three are UsbTx
+ * task state: whether the last touch submit was a trace report (set at
+ * submit, cleared by a mode-1 submit and by the recovery paths), whether this
+ * pass left a trace slot, and the counters that keep trace traffic out of the
+ * mode-1 statistics. */
+static uint8_t touch_inflight_is_trace = 0u;
+static uint8_t touch_trace_slot_ok = 0u;
+static touch_trace_usb_counters_t touch_trace_usb = {0};
+#endif
 
 /* Pure expiry decision. It takes plain values so it can only ever see the one
  * consistent snapshot its caller took, never a second load of ISR-written
@@ -889,6 +910,11 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 	}
 	if ((touch_hid_gate.ready == 0u) || (mai2_hid_touch_ready() == 0u)) {
 		touch_hid_stats.not_ready_retry_count++;
+#if TOUCH_TRACE_ENABLE
+		if (touch_inflight_is_trace != 0u) {
+			touch_trace_usb.mode1_deferred_total++;
+		}
+#endif
 		return 0u;
 	}
 
@@ -897,6 +923,9 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 	status = mai2_hid_touch_send_report(touch_ep.report_buffer,
 			sizeof(touch_ep.report_buffer));
 	if (status == (uint8_t)USBD_OK) {
+#if TOUCH_TRACE_ENABLE
+		touch_inflight_is_trace = 0u;
+#endif
 		part_latency_ms = HAL_GetTick() - touch_ep.pending_frame_start_tick;
 		touch_hid_stats.part_send_ok_count++;
 		touch_hid_stats.last_part_latency_ms = part_latency_ms;
@@ -925,34 +954,110 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 	return 0u;
 }
 
+#if TOUCH_TRACE_ENABLE
+/* Called only in a pass that sent no mode-1 part, inside the 5 ms window. */
+static uint8_t usb_reporter_touch_trace_slot_open(uint32_t now)
+{
+	uint32_t elapsed = now - touch_ep.last_frame_start_tick;
+
+	if (elapsed == 2u) {
+		return (uint8_t)(touch_trace_backlog(now) != 0u);
+	}
+	if ((elapsed == 3u) && (USB_TOUCH_TRACE_LAST_SLOT_MS >= 3u)) {
+		return (uint8_t)(touch_trace_backlog(now) >=
+				USB_TOUCH_TRACE_SLOT3_MIN_BACKLOG);
+	}
+	return 0u;
+}
+
+/* Last step of a UsbTx pass, so no MI_01, vendor or CDC submit of the same
+ * pass waits for it. A refused submit commits nothing: the report, and its
+ * trace_seq, go again at the next open slot. */
+static void usb_reporter_touch_trace_submit(uint8_t game_path)
+{
+	uint8_t *report;
+	uint8_t status;
+
+	if ((touch_hid_gate.ready == 0u) || (mai2_hid_touch_ready() == 0u)) {
+		return;
+	}
+	touch_trace_usb.stale_drop_count = (uint16_t)touch_hid_stats.stale_drop_count;
+	touch_trace_usb.touch_abort_count = (uint16_t)watchdog_stats.touch_abort_count;
+	touch_trace_usb.dropped_frames = touch_ep.dropped_frames;
+	report = touch_trace_prepare_send(game_path, &touch_trace_usb);
+	if (report == NULL) {
+		return;
+	}
+
+	usb_in_gate_arm(&touch_hid_gate, HAL_GetTick());
+	touch_inflight_is_trace = 1u;
+	status = mai2_hid_touch_send_report(report, TOUCH_TRACE_REPORT_SIZE);
+	if (status == (uint8_t)USBD_OK) {
+		touch_trace_report_sent();
+		return;
+	}
+	usb_in_gate_set_idle(&touch_hid_gate);
+	touch_inflight_is_trace = 0u;
+}
+#endif
+
 static void usb_reporter_touch_service(void)
 {
 	uint32_t now = HAL_GetTick();
+#if TOUCH_TRACE_ENABLE
+	uint8_t mode1_sent = 0u;
+	/* As the pass began: the abort below clears the flag, and the part it lets
+	 * out can go with a frame that the stuck trace report already made stale. */
+	uint8_t trace_held_touch = touch_inflight_is_trace;
+
+	touch_trace_slot_ok = 0u;
+#endif
 
 	/* In-flight watchdog (see custom endpoint). Re-arm only on a successful
 	 * abort; a BUSY abort leaves the watchdog armed for the next pass. */
 	if (usb_in_gate_watchdog_expired(&touch_hid_gate, now) != 0u) {
 		if (mai2_hid_touch_abort() == (uint8_t)USBD_OK) {
 			usb_in_gate_set_idle(&touch_hid_gate);
-			watchdog_stats.touch_abort_count++;
-			/* part_index advances on submit. A missing completion means the host
-			 * may have an incomplete multipart frame, so discard it and begin a
-			 * fresh frame instead of resuming at the next part. */
-			if (touch_ep.frame_pending != 0u) {
-				usb_reporter_touch_drop_pending();
-			} else {
-				touch_ep.dropped_frames++;
-				touch_hid_stats.dropped_frames = touch_ep.dropped_frames;
+#if TOUCH_TRACE_ENABLE
+			/* A stuck trace report is no mode-1 loss: nothing of a mode-1
+			 * frame was submitted after it (a pending frame is still at part
+			 * 0), and the 15 ms stale rule already counted the mode-1 frames
+			 * it held up. */
+			if (touch_inflight_is_trace != 0u) {
+				touch_inflight_is_trace = 0u;
+				touch_trace_usb.trace_abort_total++;
+			} else
+#endif
+			{
+				watchdog_stats.touch_abort_count++;
+				/* part_index advances on submit. A missing completion means the
+				 * host may have an incomplete multipart frame, so discard it and
+				 * begin a fresh frame instead of resuming at the next part. */
+				if (touch_ep.frame_pending != 0u) {
+					usb_reporter_touch_drop_pending();
+				} else {
+					touch_ep.dropped_frames++;
+					touch_hid_stats.dropped_frames = touch_ep.dropped_frames;
+				}
 			}
 		}
 	}
 
 	if (touch_ep.frame_pending != 0u) {
+#if TOUCH_TRACE_ENABLE
+		mode1_sent = usb_reporter_touch_try_send_part();
+#else
 		(void)usb_reporter_touch_try_send_part();
+#endif
 		if (touch_ep.frame_pending != 0u) {
 			if ((uint32_t)(now - touch_ep.pending_frame_start_tick) >=
 					USB_TOUCH_REPORT_STALE_PENDING_MS) {
 				touch_hid_stats.stale_drop_count++;
+#if TOUCH_TRACE_ENABLE
+				if (trace_held_touch != 0u) {
+					touch_trace_usb.mode1_stale_after_trace++;
+				}
+#endif
 				usb_reporter_touch_drop_pending();
 			}
 			return;
@@ -961,6 +1066,11 @@ static void usb_reporter_touch_service(void)
 
 	if ((uint32_t)(now - touch_ep.last_frame_start_tick) <
 			USB_TOUCH_REPORT_INTERVAL_MS) {
+#if TOUCH_TRACE_ENABLE
+		if (mode1_sent == 0u) {
+			touch_trace_slot_ok = usb_reporter_touch_trace_slot_open(now);
+		}
+#endif
 		return;
 	}
 	if (input_snapshot_get_latest(&touch_ep.active_snapshot) == 0u) {
@@ -1032,6 +1142,11 @@ void usb_reporter_reset(void)
 	usb_in_gate_set_idle(&keyboard_hid_gate);
 	usb_in_gate_set_idle(&touch_hid_gate);
 	usb_bus_reset_pending = 0u;
+#if TOUCH_TRACE_ENABLE
+	touch_inflight_is_trace = 0u;
+	touch_trace_slot_ok = 0u;
+	memset(&touch_trace_usb, 0, sizeof(touch_trace_usb));
+#endif
 	if (cdc_high_queue != NULL) {
 		(void)xQueueReset(cdc_high_queue);
 	}
@@ -1070,6 +1185,15 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 		usb_in_gate_set_idle(&keyboard_hid_gate);
 		usb_in_gate_set_idle(&touch_hid_gate);
 		last_keyboard_report_valid = 0u;
+#if TOUCH_TRACE_ENABLE
+		/* The trace report the reset took is counted as a trace loss, never as
+		 * a dropped mode-1 frame; a pending mode-1 frame is lost as before. */
+		if ((touch_was_in_flight != 0u) && (touch_inflight_is_trace != 0u)) {
+			touch_trace_usb.trace_abort_total++;
+			touch_was_in_flight = 0u;
+		}
+		touch_inflight_is_trace = 0u;
+#endif
 		if (touch_ep.frame_pending != 0u) {
 			usb_reporter_touch_drop_pending();
 		} else if (touch_was_in_flight != 0u) {
@@ -1086,6 +1210,31 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 	usb_reporter_custom_service_endpoint();
 	usb_reporter_vendor_service_endpoint();
 	usb_reporter_cdc_service_endpoint();
+#if TOUCH_TRACE_ENABLE
+	if (touch_trace_slot_ok != 0u) {
+		uint8_t game_path = 0u;
+
+		if (debug_flag != 0u) {
+			game_path |= TOUCH_TRACE_PATH_DEBUG;
+			if (debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34) {
+				game_path |= TOUCH_TRACE_PATH_RAW_34;
+			}
+		}
+		if (heartbeat_active != 0u) {
+			game_path |= TOUCH_TRACE_PATH_HEARTBEAT;
+		}
+		if (touch_scan_enabled != 0u) {
+			game_path |= TOUCH_TRACE_PATH_TOUCH_SCAN;
+		}
+		if (benchmark_quiet != 0u) {
+			game_path |= TOUCH_TRACE_PATH_BENCHMARK_QUIET;
+		}
+		if (cdc_heartbeat_active != 0u) {
+			game_path |= TOUCH_TRACE_PATH_CDC_HEARTBEAT;
+		}
+		usb_reporter_touch_trace_submit(game_path);
+	}
+#endif
 }
 
 uint8_t usb_reporter_cdc_enqueue_high(const uint8_t *buf, uint16_t len)
