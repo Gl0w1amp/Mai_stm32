@@ -144,7 +144,12 @@ p1/p50/p99 (the USB + host latency distribution), a piecewise refit when the
 envelope bends by more than 0.3 ms across 30 s windows, a 0.5 %-quantile slope
 cross-check and the USB frame-number check (FRAME_B `send_fn`, LCK = 1 and
 LSOF = 0 only). `rx_us` stamps taken inside the HAL tick update window
-(1000 µs early) are corrected where they show as an isolated −1000/+1000 pair.
+(1000 µs early) are corrected where they show as an isolated −1000/+1000 pair
+and the stamp's TIM2 counter part is below 100. Stamps are
+`(ms·1000 + CNT) mod 2^32`, so after 71.6 min of uptime the counter part is
+`(rx + us_base) % 1000`, with `us_base` (the 2^32 wraps before the capture
+began) taken from STATUS `uptime_ms`; a boot without STATUS relies on the
+interval pair alone.
 
 ## Report (`report`)
 
@@ -201,6 +206,7 @@ pin:
 - a build with a tuned header replaying exactly, the build's own
   FW_GIT_HASH revision after a header-only commit, and stale-timeout variants;
 - zone deltas in the firmware's units, and a marginal B touch;
+- an rx stamp glitch after the µs counter wrapped;
 
 ## Not yet
 

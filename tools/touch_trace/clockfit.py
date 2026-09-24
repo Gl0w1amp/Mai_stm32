@@ -205,13 +205,18 @@ def sof_check(fn_samples, b):
             "diff_ppm": round((slope / expected - 1.0) * 1e6, 1)}
 
 
-def correct_rx_glitches(frames):
+def correct_rx_glitches(frames, us_base=None):
     """rx_us of consecutive frames -> (corrected dict frame_seq -> rx_us, count).
 
     HAL_TIM_IRQHandler clears the update flag before HAL_IncTick, so a UART
     ISR landing in between reads the new counter with the old millisecond:
     a stamp exactly 1000 µs early whose counter part is near 0. It shows as an
-    isolated -1000/+1000 pair in the frame intervals and is undone here."""
+    isolated -1000/+1000 pair in the frame intervals and is undone here.
+
+    The counter part is (rx + us_base) % 1000 only with the segment's us_base
+    (BootSegment.us_base, from STATUS uptime): after the first 2^32 µs wrap
+    (71.6 min of uptime) rx % 1000 is not the counter. Without us_base the
+    isolated interval pair alone decides."""
     seqs = sorted(frames)
     rx = {fs: frames[fs] for fs in seqs}
     intervals = [rx[b] - rx[a] for a, b in zip(seqs, seqs[1:]) if b == a + 1]
@@ -224,7 +229,8 @@ def correct_rx_glitches(frames):
         if prev + 1 != cur or cur + 1 != nxt:
             continue
         d1, d2 = rx[cur] - rx[prev], rx[nxt] - rx[cur]
-        if rx[cur] % 1000 < 100 and abs(d1 - typical + 1000) < 300 and abs(d2 - typical - 1000) < 300:
+        counter_low = us_base is None or (rx[cur] + us_base) % 1000 < 100
+        if counter_low and abs(d1 - typical + 1000) < 300 and abs(d2 - typical - 1000) < 300:
             rx[cur] += 1000
             fixed += 1
     return rx, fixed

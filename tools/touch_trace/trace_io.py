@@ -524,6 +524,8 @@ class BootSegment:
     orphans: dict = field(default_factory=dict)     # "FRAME_A"/"FRAME_B" -> count
     send_us: list = field(default_factory=list)     # unwrapped, parallel to reports
     sim: bool = False
+    # add to send_us/rx_us for HAL ms * 1000 + TIM2->CNT (None without STATUS)
+    us_base: int | None = None
 
     @property
     def label(self):
@@ -626,6 +628,11 @@ def _assemble(source, index, reports):
             seg.statuses.append(report)
             if seg.boot_id is None:
                 seg.boot_id = report.fields["boot_id"]
+            if seg.us_base is None:
+                # Stamps are (ms * 1000 + CNT) mod 2^32 and the unwrap above
+                # starts at the capture's first report, not at boot: STATUS's
+                # HAL ms says how many 2^32 us wraps came before.
+                seg.us_base = round((report.fields["uptime_ms"] * 1000 - send) / U32) * U32
     if seg.boot_id16 is None and seg.boot_id is not None:
         seg.boot_id16 = seg.boot_id & 0xFFFF
     for fs, (b, send) in frame_b.items():

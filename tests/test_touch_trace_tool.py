@@ -185,10 +185,15 @@ class SyntheticCaptureTests(unittest.TestCase):
 
     def test_rx_stamp_glitch_is_corrected(self):
         seg = self.validation.segments[0].segment
-        rx, fixed = clockfit.correct_rx_glitches({fs: f.rx_us for fs, f in seg.frames.items()})
+        boot = self.truth.boots[0]
+        self.assertIsNotNone(boot.rx_glitch)
+        self.assertEqual(seg.us_base, 0)
+        rx, fixed = clockfit.correct_rx_glitches({fs: f.rx_us for fs, f in seg.frames.items()},
+                                                 seg.us_base)
         self.assertEqual(fixed, 1)
-        fs = self.scenario.rx_glitch_at + 1
+        fs = boot.rx_glitch + 1
         self.assertEqual(rx[fs] - seg.frames[fs].rx_us, 1000)
+        self.assertEqual(rx[fs], boot.rx_us[boot.rx_glitch])
 
     def test_zone_deltas_are_what_the_firmware_compares(self):
         """B/C/E are stateless: touched exactly when raw minus the baseline the
@@ -438,6 +443,31 @@ class StaleVariantTests(unittest.TestCase):
         self.assertEqual(replay.link_stalled(a, frame(2, 530), 400, 529), (True, True))
         # not consecutive: the rx gap spans several frames, the recorded evidence decides
         self.assertEqual(replay.link_stalled(a, frame(5, 530, stale=1), 400, 600), (True, False))
+
+
+@unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+class LongUptimeTests(unittest.TestCase):
+    def test_rx_glitch_is_found_after_the_microsecond_counter_wrapped(self):
+        """touch_trace_now_us() is (ms * 1000 + CNT) mod 2^32: after 71.6 min
+        rx % 1000 is not the counter part. The capture starts 143 min after
+        boot and wraps again 10 s in; STATUS uptime gives the wraps."""
+        truth = synth.generate(synth.Scenario(
+            frames=600, boot_uptime_us=2 * tio.U32 - 10_000_000, rx_glitch_at=380, reset_at=None,
+            stale_at=None, config_at=None, loss_at=None, mode1=False))
+        boot = truth.boots[0]
+        self.assertIsNotNone(boot.rx_glitch)
+        v = val.validate(_capture(truth))
+        self.assertTrue(v.passed, [c.__dict__ for c in v.checks])
+        seg = v.segments[0].segment
+        self.assertEqual(seg.us_base, tio.U32)
+        stamps = {fs: f.rx_us for fs, f in seg.frames.items()}
+        rx, fixed = clockfit.correct_rx_glitches(stamps, seg.us_base)
+        self.assertEqual(fixed, 1)
+        for fs in stamps:
+            self.assertEqual(rx[fs] + seg.us_base, boot.rx_us[fs - 1], fs)
+        self.assertEqual(clockfit.correct_rx_glitches(stamps, 0)[1], 0)      # the bug: wrong base
+        self.assertEqual(clockfit.correct_rx_glitches(stamps)[1], 1)         # pair alone
+        self.assertEqual(classify.frame_intervals(seg)[1], 1)
 
 
 @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")

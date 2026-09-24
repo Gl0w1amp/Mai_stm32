@@ -78,7 +78,7 @@ def frame_intervals(seg):
     -1000 µs stamp-glitch correction. Simulator frames (FRAME_B SIM flag) are
     left out: their rate is the simulator's, not the PSoC's."""
     real = {fs: f.rx_us for fs, f in seg.frames.items() if _real(f)}
-    rx, fixed = clockfit.correct_rx_glitches(real)
+    rx, fixed = clockfit.correct_rx_glitches(real, seg.us_base)
     seqs = sorted(rx)
     intervals = [rx[b] - rx[a] for a, b in zip(seqs, seqs[1:]) if b == a + 1]
     return intervals, fixed

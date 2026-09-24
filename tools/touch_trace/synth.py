@@ -44,7 +44,10 @@ class Scenario:
     config_at: int | None = 800          # thresholds change before this frame
     config_change: dict = field(default_factory=lambda: {9: 1500, 3: 2500})
     loss_at: int | None = 1000           # this frame's record is dropped
-    rx_glitch_at: int | None = None      # this frame's rx_us is stamped 1000 µs early
+    # The first frame from here whose true counter part (µs % 1000) is below
+    # 100 gets its rx_us stamped 1000 µs early, as the HAL tick race does; the
+    # frame's true time is not moved.
+    rx_glitch_at: int | None = None
     second_boot_frames: int = 0          # frames after an MCU reset
     quiet: bool = False                  # no noise and no drift: raw = base + presses
     mode1: bool = True
@@ -59,7 +62,8 @@ class BootTruth:
     states: list                # per frame index, 288 B
     recorded: list              # frame indexes whose FRAME pair was recorded
     raw: list
-    rx_us: list
+    rx_us: list                 # true µs since boot
+    rx_glitch: int | None = None    # frame index stamped 1000 µs early
 
 
 @dataclass
@@ -240,6 +244,9 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
     next_status = None
     recorded = []
     isr = 0
+    glitch = None
+    irregular = {x for at in (sc.stale_at, sc.reset_at, sc.loss_at) if at is not None
+                 for x in (at - 1, at, at + 1)} if first_boot else set()
 
     def status_builder(frame_seq, uptime_us):
         fields = dict(uptime_ms=uptime_us // 1000, isr_frame_counter=isr, boot_id=boot_id,
@@ -285,9 +292,10 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
         sender.run_until(t)
         isr += 1 + (1 if rng.random() < 0.01 else 0)
         rx_us = t
-        if sc.rx_glitch_at == i:
-            rx_us = t - t % 1000 + 20 - 1000
-            t = t - t % 1000 + 20
+        if (sc.rx_glitch_at is not None and glitch is None and i >= sc.rx_glitch_at
+                and t % 1000 < 100 and not {i, i + 1} & irregular and i + 1 < frames):
+            rx_us = t - 1000
+            glitch = i
         rx.append(t)
         delay = rng.randrange(150, 900)
         pub_t = t + delay
@@ -349,7 +357,8 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
         sender.queue("ring", pub_t, lambda s, w, fs=fs, f=b_fields: tio.encode_report(
             tio.FRAME_B, s, fs, w, tio.body_frame_b(send_fn=sender.fn_at(w), game_path=0x04, **f)))
     sender.run_until(t + 400_000)
-    return BootTruth(boot_id=boot_id, bits=bits, states=states, recorded=recorded, raw=raw, rx_us=rx)
+    return BootTruth(boot_id=boot_id, bits=bits, states=states, recorded=recorded, raw=raw, rx_us=rx,
+                     rx_glitch=glitch)
 
 
 def _queue_cfg(sender, ready, fs, ident, sheet, thresholds, consts, config_epoch, lease_epoch, reason):
