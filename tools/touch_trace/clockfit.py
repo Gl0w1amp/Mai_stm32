@@ -1,8 +1,9 @@
 """Device-to-host clock alignment.
 
 The device clock (TIM2 on HSI16, no crystal) drifts against the host, so the
-map needs a slope as well as an offset. Every report carries send_us (device
-µs, stamped right before the IN submit) and arrives at host time h, and
+map needs a slope as well as an offset. Every report but FRAME_P carries
+send_us (device µs, stamped right before the IN submit; FRAME_P has no stamp
+and is left out) and arrives at host time h, and
 h = a + b*s + e with e >= 0 (transfer and host latency only ever add). The
 fit is the lower envelope minimising the total residual, which is exactly the
 edge of the lower convex hull of (s, h) that spans mean(s) (the objective is
@@ -330,10 +331,12 @@ def correct_rx_glitches(frames, us_base=None):
 
 
 def segment_samples(seg):
-    """(send_us, host_ns) of every report of a boot segment, and the FRAME_B
-    send_fn samples."""
-    samples = list(zip(seg.send_us, (r.host_ns for r in seg.reports)))
-    fns = [(f.send_us, f.b["send_fn"]) for f in seg.frames.values()]
+    """(send_us, host_ns) of every report of a boot segment that carries
+    send_us, and the FRAME_B send_fn samples. FRAME_P has neither (compact
+    contract 1.2): it is left out."""
+    samples = [(s, r.host_ns) for s, r in zip(seg.send_us, seg.reports) if s is not None]
+    fns = [(f.send_us, f.b["send_fn"]) for f in seg.frames.values()
+           if f.send_us is not None and f.b["send_fn"] is not None]
     return samples, fns
 
 

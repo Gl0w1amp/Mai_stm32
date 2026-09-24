@@ -3,7 +3,8 @@
 0. Format: a mode-2 report of another trace_format fails the capture (its
    offsets are not this tool's).
 1. Transport integrity: trace_seq / frame_seq gaps, RECORDS_LOST, the STATUS
-   loss counters, incomplete records, recorder drops.
+   loss counters, incomplete records, FRAME_P reports that could not be
+   decoded (their previous frame record was lost), recorder drops.
 2. Replay exactness: every replayed frame's bits and every checkpoint equal;
    the first divergence is reported by frame, zone and field. A checkpoint
    divergence under the default FMA emulation is re-run with the swapped
@@ -25,7 +26,7 @@ PASS, WARN, FAIL = "pass", "warn", "fail"
 _ORDER = {PASS: 0, WARN: 1, FAIL: 2}
 STATUS_COUNTERS = ("frames_suppressed_total", "ring_drop_total", "trace_abort_total",
                    "mode1_deferred_total", "mode1_stale_after_trace", "ckpt_skipped_total",
-                   "publish_marker_drop")
+                   "publish_marker_drop", "missed_collections")
 
 
 @dataclass
@@ -74,7 +75,9 @@ class Validation:
 def _counter_delta(statuses, name, width=16):
     if not statuses:
         return None
-    values = [s.fields[name] for s in statuses]
+    values = [s.fields[name] for s in statuses if name in s.fields]
+    if not values:
+        return None
     mod = 1 << width
     total = 0
     for a, b in zip(values, values[1:]):
@@ -96,6 +99,8 @@ def transport(seg):
         "kinds": tio.kind_counts(seg.reports),
         "trace_seq_missing": tio.trace_seq_gaps(seg.reports),
         "frames_recorded": len(frames),
+        "frame_encodings": tio.frame_encodings(seg),
+        "frame_p_undecodable": dict(seg.p_undecodable),
         "frame_seq_span": (frames[0], frames[-1]) if frames else None,
         "frames_not_recorded_in_span": missing,
         "records_lost_flags": lost_flags,
@@ -131,14 +136,24 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None,
         result.segments.append(sr)
         scope = seg.label
         sr.transport = t = transport(seg)
-        loss = t["trace_seq_missing"] + t["records_lost_flags"] + sum(t["orphan_halves"].values())
+        enc = t["frame_encodings"]
+        undecodable = enc["P_undecodable"]
+        loss = (t["trace_seq_missing"] + t["records_lost_flags"] + sum(t["orphan_halves"].values())
+                + undecodable)
         status = PASS if loss == 0 and not t["incomplete_ckpts"] else WARN
         extra = ", ".join(f"{k} +{v['during']}" for k, v in t.items()
                           if isinstance(v, dict) and "during" in v and v["during"])
+        compact = ""
+        if enc["ABS12"] or enc["DELTA12"] or undecodable:
+            compact = (f" ({enc[tio.TWO_REPORT]} FRAME_A+B, {enc['ABS12']} ABS12, "
+                       f"{enc['DELTA12']} DELTA12 FRAME_P)")
         result.add("transport", status,
-                   f"{t['reports']} reports, {t['frames_recorded']} frames; trace_seq missing "
+                   f"{t['reports']} reports, {t['frames_recorded']} frames{compact}; trace_seq missing "
                    f"{t['trace_seq_missing']}, RECORDS_LOST {t['records_lost_flags']}, frames not "
                    f"recorded inside the span {t['frames_not_recorded_in_span']}"
+                   + (f", FRAME_P not decodable {undecodable} "
+                      f"({', '.join(f'{k} {v}' for k, v in sorted(t['frame_p_undecodable'].items()))})"
+                      if undecodable else "")
                    + (f"; STATUS {extra}" if extra else ""), scope)
 
         identity = seg.identity()

@@ -76,6 +76,10 @@ def cmd_info(args):
               f"{sum(c.complete for c in seg.cfgs.values())} CFG sets, {len(seg.publishes)} PUBLISH, "
               f"{len(seg.statuses)} STATUS{', SIM' if seg.sim else ''}")
         print("  kinds:", tio.kind_counts(seg.reports))
+        enc = tio.frame_encodings(seg)
+        if enc["ABS12"] or enc["DELTA12"] or enc["P_undecodable"]:
+            print("  frame records:", enc,
+                  f"(FRAME_P not decodable by reason: {seg.p_undecodable})" if seg.p_undecodable else "")
         if ident:
             print(f"  firmware {'.'.join(map(str, ident['version']))} {ident['version_string']!r} "
                   f"git {ident['git_hash']} algo {ident['algo_hash']:08x} crc {ident['crc32']:08x} "
@@ -231,7 +235,8 @@ def cmd_report(args):
 
 def cmd_synth(args):
     scenario = synth.Scenario(seed=args.seed, frames=args.frames,
-                              second_boot_frames=args.second_boot, sim=args.sim)
+                              second_boot_frames=args.second_boot, sim=args.sim,
+                              frame_p=args.frame_p)
     result = synth.generate(scenario)
     synth.write(args.out, result)
     print(f"wrote {len(result.records)} reports to {args.out}")
@@ -284,6 +289,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--second-boot", type=int, default=0)
     p.add_argument("--sim", action="store_true")
+    p.add_argument("--frame-p", action="store_true",
+                   help="write plain frames as one-report FRAME_P where the firmware would")
     p.set_defaults(func=cmd_synth)
     p = sub.add_parser("whatif")
     p.set_defaults(func=cmd_whatif)

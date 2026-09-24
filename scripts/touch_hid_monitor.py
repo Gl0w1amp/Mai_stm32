@@ -48,6 +48,10 @@ TRACE_KIND_NAMES = {
     0x22: "CFG_THR_A", 0x23: "CFG_THR_B", 0x24: "CFG_CONST", 0x28: "STATUS",
     0x30: "CKPT0", 0x31: "CKPT1", 0x32: "CKPT2", 0x33: "CKPT3", 0x34: "CKPT4", 0x35: "CKPT5",
 }
+# One-report frame: kind byte 0x80 | enc << 6 | shift << 3 | t33 << 1 | t32.
+# Its bytes 5..15 are not the common header: byte 5 is frame_seq & 0xFF.
+TRACE_FRAME_P = 0x80
+TRACE_FRAME_P_DELTA = 0x40
 
 
 def make_serial_frame(command: int, payload: bytes = b"") -> bytes:
@@ -120,15 +124,27 @@ def read_capture(path: str):
 class TraceSummary:
     """Per-interval counts of what arrived, and the gaps that matter: trace_seq
     (a report lost on the way), frame_seq between frame records and the boot
-    and lease identity from STATUS."""
+    and lease identity from STATUS.
+
+    A FRAME_P (kind bit 7) carries only frame_seq & 0xFF: its frame_seq is
+    the previous frame record's + 1 when the low byte says so, else the next
+    value with that low byte (a record was lost on the way). It decodes only
+    when the previous record was complete (FRAME_A + FRAME_B, or a FRAME_P
+    that decoded); p_undecodable counts those that did not, until the next
+    FRAME_A + FRAME_B. records counts frame records per encoding: two_report,
+    ABS12, DELTA12."""
 
     def __init__(self) -> None:
         self.kinds: collections.Counter = collections.Counter()
+        self.records: collections.Counter = collections.Counter()
         self.mode1 = 0
         self.trace_seq = None
         self.trace_seq_gaps = 0
         self.frame_seq = None
         self.frame_gaps = 0
+        self.frame_a_seq = None
+        self.chain_ok = False
+        self.p_undecodable = 0
         self.cfg_frame_seq = None
         self.status = None
 
@@ -138,7 +154,29 @@ class TraceSummary:
         the next report is compared with nothing."""
         self.trace_seq = None
         self.frame_seq = None
+        self.frame_a_seq = None
+        self.chain_ok = False
         self.cfg_frame_seq = None
+
+    def _feed_frame_p(self, report: bytes) -> None:
+        encoding = "DELTA12" if report[3] & TRACE_FRAME_P_DELTA else "ABS12"
+        if self.frame_seq is None:
+            # nothing to chain to (reopened, or no frame record yet)
+            self.p_undecodable += 1
+            self.chain_ok = False
+            return
+        expected = self.frame_seq + 1
+        step = (report[5] - expected) & 0xFF
+        if step:
+            # The firmware writes a FRAME_P only right after a recorded frame,
+            # so a jump here is a frame record lost on the way.
+            self.frame_gaps += 1
+        if self.chain_ok and not step:
+            self.records[encoding] += 1
+        else:
+            self.p_undecodable += 1
+            self.chain_ok = False
+        self.frame_seq = expected + step
 
     def feed(self, report: bytes) -> None:
         if len(report) < 16 or report[0] != REPORT_ID:
@@ -149,14 +187,21 @@ class TraceSummary:
         if report[2] != MODE_TRACE:
             return
         kind, seq = report[3], report[4]
-        self.kinds[TRACE_KIND_NAMES.get(kind, f"0x{kind:02x}")] += 1
+        name = "FRAME_P" if kind & TRACE_FRAME_P else TRACE_KIND_NAMES.get(kind, f"0x{kind:02x}")
+        self.kinds[name] += 1
         if self.trace_seq is not None and seq != (self.trace_seq + 1) & 0xFF:
             self.trace_seq_gaps += 1
         self.trace_seq = seq
+        if kind & TRACE_FRAME_P:
+            # dispatched before reading bytes 8..11: they are not frame_seq here
+            self._feed_frame_p(report)
+            return
         frame_seq = struct.unpack_from("<I", report, 8)[0]
         if 0x20 <= kind <= 0x24:
             self.cfg_frame_seq = frame_seq
-        if kind == 0x11:
+        if kind == 0x10:
+            self.frame_a_seq = frame_seq
+        elif kind == 0x11:
             # Not a gap: RECORDS_LOST or SYNC on this frame, or a sync point
             # in between whose own frame record did not fit the ring (its CFG
             # set and checkpoint cover it, and the frame after it carries no
@@ -167,6 +212,10 @@ class TraceSummary:
             if self.frame_seq is not None and frame_seq != self.frame_seq + 1 and not explained:
                 self.frame_gaps += 1
             self.frame_seq = frame_seq
+            self.chain_ok = self.frame_a_seq == frame_seq
+            self.frame_a_seq = None
+            if self.chain_ok:
+                self.records["two_report"] += 1
         elif kind == 0x28 and len(report) >= 60:
             self.status = {
                 "boot_id": f"{struct.unpack_from('<I', report, 42)[0]:08x}",
@@ -177,14 +226,27 @@ class TraceSummary:
                 "sync_state": report[57],
                 "link": report[59],
             }
+            if len(report) >= 64:
+                # 0 from firmware without FRAME_P
+                self.status.update({
+                    "game_path": report[60],
+                    "sof_synced": report[61] & 1,
+                    "sync_pos": (report[61] >> 1) & 3,
+                    "missed_collections": struct.unpack_from("<H", report, 62)[0],
+                })
 
     def line(self) -> str:
         kinds = " ".join(f"{name}={n}" for name, n in sorted(self.kinds.items()))
         text = (f"mode1={self.mode1} {kinds or 'no trace reports'} "
                 f"trace_seq_gaps={self.trace_seq_gaps} frame_gaps={self.frame_gaps}")
+        if self.records or self.p_undecodable:
+            text += (f" records two_report={self.records['two_report']} "
+                     f"ABS12={self.records['ABS12']} DELTA12={self.records['DELTA12']} "
+                     f"p_undecodable={self.p_undecodable}")
         if self.status:
             text += " status=" + json.dumps(self.status, sort_keys=True)
         self.kinds.clear()
+        self.records.clear()
         self.mode1 = 0
         return text
 

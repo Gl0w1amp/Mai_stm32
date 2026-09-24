@@ -12,7 +12,8 @@ the same raw input through other thresholds, sheets or constants.
 
 Wire format and lease: `docs/touch-trace.md` and
 `docs/touch-hid-protocol.md` (firmware branch). This README covers the
-analysis side.
+analysis side, including how it reads the one-report frame FRAME_P
+("FRAME_P" below).
 
 ## Requirements
 
@@ -48,8 +49,12 @@ py -B tools/touch_trace info     CAPTURE
 py -B tools/touch_trace validate CAPTURE [--json]
 py -B tools/touch_trace replay   CAPTURE [--threshold B2=1500] [--define NAME=VALUE] [--sheet FILE] [--csv OUT]
 py -B tools/touch_trace report   CAPTURE --out DIR
-py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--sim]
+py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--sim] [--frame-p]
 ```
+
+`info` prints the report kinds per boot and, when the trace has FRAME_P,
+how its frame records came: `two_report` (FRAME_A + FRAME_B), `ABS12`,
+`DELTA12`, and `P_undecodable` with the reason.
 
 - `validate` exits 1 when the capture fails (see below). `replay` with a
   variant and `report` refuse a failing capture unless `--force`.
@@ -124,13 +129,69 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
   the timeout the result is marked approximate: the firmware polls every
   1 ms tick).
 
+## FRAME_P (one report per plain frame)
+
+Firmware with SOF-synced UsbTx sends a plain frame (no sync, CFG,
+checkpoint or loss flag; same epochs, SIM and protocol as the frame record
+before it; `isr_frames` one on; snapshot_seq step 1..255; rx step at most
+65535 µs) as one report, kind byte `0x80 | enc << 6 | shift << 3 | t33 << 1
+| t32`, with the 34 raw values as 12-bit fields: ABS12 `raw >> shift`, or
+DELTA12 `(raw - previous raw) >> shift`. The contract is
+`.analysis/touch-trace-2026-09-24/contract/compact_frame_and_sof_sync.md`;
+`trace_io.frame_p_for()` is a reference encoder that mirrors its section
+1.1 exactly (ABS12 first, then DELTA12; shift = min(4, trailing zeros)).
+
+- **Format.** Firmware that sends FRAME_P puts `trace_format` 2 in byte 6 of
+  every other report. Format 1 (the first trace firmware) has no FRAME_P, and
+  its STATUS bytes 60..63 are zero: they are dropped as unknown.
+- **Dispatch.** A FRAME_P has none of the common header past byte 4 (byte 5
+  is `frame_seq & 0xFF`, 6 the snapshot step, 7..8 the rx step, 9..12 touch
+  bits 0..31), so `decode_report()` looks at the kind byte first. Shift 5..7
+  or kind bit 2 set is a decode problem (a WARN), as is a snapshot step of 0.
+  A decoded FRAME_P has `kind == FRAME_P` and `frame_seq`, `send_us`,
+  `trace_format` None.
+- **Chain.** In arrival (= trace_seq) order, a FRAME_P decodes only against
+  the frame record right before it: that record was complete (FRAME_A +
+  FRAME_B, or a FRAME_P that decoded) and its frame_seq + 1 has the report's
+  low byte. Otherwise it is counted as undecodable (reason `chain`), and so is
+  every FRAME_P after it until the next FRAME_A + FRAME_B: DELTA12 needs the
+  previous raw and every carried field comes from the previous record. They
+  show as a frame_seq gap, a WARN on `transport` ("FRAME_P not decodable N")
+  and end the replay span as any missing frame does.
+- **Alias guard.** trace_seq and the frame_seq byte are both u8. When a
+  trace_seq gap lies between the previous record and a FRAME_P whose low byte
+  matches, and more than 250 ms of host time separate them, the match may be
+  256 frames late (a reader that stalled for a second and whose HID buffer
+  kept only the newest reports): it is not decoded (reason `alias_guard`).
+  No FRAME_P run exceeds the trace's 600 reports/s, so 256 lost frames take
+  at least ~0.43 s.
+- **Reconstructed record.** raw, touch bits (t32/t33 from the kind byte),
+  `frame_seq = previous + 1`, `rx_us` and `snapshot_seq` = previous + step,
+  `isr_frames` = previous + 1, epochs, lease, boot id, `pub_epoch` = previous,
+  flags = previous & 0x83. `game_path` is the latest FRAME_B byte 57 or STATUS
+  byte 60 before it (the firmware sends a STATUS whenever game_path changes);
+  after a trace_seq gap it is unknown (None, "unknown" in link health) until
+  the next FRAME_B or STATUS, since the lost report may have been that STATUS.
+- **Not on the wire:** `send_us`, `send_fn`, `publish_delay_us` (None). The
+  clock fit uses only the reports that carry `send_us`, and the SOF check
+  only FRAME_B, so a FRAME_P capture has fewer clock samples (every STATUS,
+  CFG, checkpoint part, PUBLISH and two-report frame still counts). A FRAME_P
+  frame's decision time is `rx_us` + the segment's median `publish_delay_us`
+  of its two-report frames (`Publish.estimated`, `decision_estimated` in
+  edges.csv).
+- **STATUS bytes 60..63:** `game_path`, `sof_synced` (bit 0 of 61),
+  `sync_position` (bits 1-2: 0 = 800 µs, 1 = 133 µs, 2 = 467 µs after SOF),
+  `missed_collections` (u16). The last values are in link health; a rising
+  `missed_collections` shows in the transport detail. Firmware without
+  FRAME_P sends zeros there.
+
 ## Validation (`validate`)
 
 | Check | Fails when | Warns when |
 |---|---|---|
-| transport | | trace_seq gaps, RECORDS_LOST, orphan FRAME halves, incomplete checkpoints, STATUS loss counters rising |
+| transport | | trace_seq gaps, RECORDS_LOST, orphan FRAME halves, FRAME_P that cannot be decoded, incomplete checkpoints, STATUS loss counters rising |
 | algorithm source | the source cannot be read | the identity cannot vouch for the source |
-| format | a mode-2 report of another `trace_format` (a bench file of another `format` or an AquaMai export of another `schema_version` is refused when read) | |
+| format | a mode-2 report of a `trace_format` other than 1 and 2 (a bench file of another `format` or an AquaMai export of another `schema_version` is refused when read) | |
 | constants | CFG_CONST records of one boot disagree | no CFG_CONST record (the header's values are used). A header that differs from CFG_CONST is a note: the replay uses the recorded values |
 | replay | any replayed frame's bits or any checkpoint differs; the first divergence names frame, zone and field | nothing replayable |
 | clock | | too few reports; SOF disagrees by more than 200 ppm; median residual above 3 ms |
@@ -205,7 +266,13 @@ and the device clock drifts against the host. It models the rules, so it
 cannot catch a firmware that deviates from them: that takes a real capture.
 It does not model the host phase bands in which the trace gets no slot
 (docs/touch-trace.md, "Recording rules"), so its captures lose fewer frames
-than a board does at the same rate.
+than a board does at the same rate. `Scenario(frame_p=True)` (`synth
+--frame-p`) writes plain frames as FRAME_P by `trace_io.frame_p_for()`;
+`base_range` sets the idle raw level (a low one, e.g. `(1000, 3000)`, gives
+ABS12, presses DELTA12 and onsets two-report frames in one trace);
+`game_path_changes` changes the game_path UsbTx stamps, with the STATUS the
+firmware then sends. The UsbTx slots stay the unsynced ones (slot 2 backlog
+>= 1, slot 3 backlog >= 3), not the SOF-synced slots 2, 3 and 4.
 
 Tests (in the host suite, `python3 -m unittest discover -s tests`):
 `tests/test_capsense_replay.py` (golden A/D and B/C/E sequences, the exact
@@ -222,7 +289,17 @@ pin:
 - zone deltas in the firmware's units, and a marginal B touch;
 - an rx stamp glitch after the µs counter wrapped;
 - the miss window per note type;
-- refusing other format versions.
+- refusing other format versions;
+- FRAME_P: the 12-bit packing, ABS12 at shift 0 and 4, DELTA12 signs and the
+  -2048/2047 edges, the DELTA12 shift taken from the previous frame too, every
+  rule that forces two reports, the reconstructed FRAME_B fields, STATUS
+  60..63; a mixed ABS12/DELTA12/two-report synthetic capture decoding to
+  exactly the encoded frames and replaying exactly; a lost report making the
+  following FRAME_P undecodable until the next FRAME_A + FRAME_B (reported,
+  the rest still exact); game_path reaching FRAME_P through STATUS and going
+  unknown after a gap; the alias guard; the clock fit ignoring FRAME_P; and
+  `scripts/touch_hid_monitor.py`'s summary counting encodings without false
+  frame_seq gaps.
 
 ## Not yet
 

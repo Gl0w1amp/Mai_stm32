@@ -131,6 +131,10 @@ def link_health(seg, transport):
     frames = [seg.frames[fs] for fs in sorted(seg.frames)]
     game_path = {}
     for f in frames:
+        if f.b["game_path"] is None:
+            # a FRAME_P after a trace_seq gap that may have hidden a STATUS
+            game_path["unknown"] = game_path.get("unknown", 0) + 1
+            continue
         for bit, name in tio.GAME_PATH_BITS.items():
             if f.b["game_path"] & bit:
                 game_path[name] = game_path.get(name, 0) + 1
@@ -150,7 +154,8 @@ def link_health(seg, transport):
         "protocol": sorted({f.flags & tio.FLAG_PROTOCOL_MASK for f in frames}),
         "status_last": {k: last.get(k) for k in ("ring_high_water", "ckpt_period", "sync_state",
                                                   "link_flags", "mi05_stale_drop",
-                                                  "mi05_dropped_frames") if k in last},
+                                                  "mi05_dropped_frames", "game_path", "sof_synced",
+                                                  "sync_position", "missed_collections") if k in last},
         "transport": {k: v for k, v in transport.items() if k not in ("kinds",)},
     }
 

@@ -7,7 +7,9 @@ then decoded, split into boots, replayed and clock-fitted, and must come out
 exact against the generator's truth. The AquaMai loader is exercised with a
 session folder written per the export contract.
 """
+import collections
 import gzip
+import importlib.util
 import io
 import os
 import subprocess
@@ -84,17 +86,17 @@ class WireFormatTests(unittest.TestCase):
             tio.decode_report(bytes(bad))
 
     def test_other_format_versions_are_refused(self):
-        """trace_format 2 would be decoded with format-1 offsets and no
+        """trace_format 3 would be decoded with format-2 offsets and no
         message: it fails validation instead. So do a bench file or an AquaMai
         export of another version."""
         newer = bytearray(tio.encode_report(tio.STATUS, 0, 1, 2, tio.body_status()))
-        newer[6] = 2
+        newer[6] = 3
         with self.assertRaises(tio.UnsupportedFormatError):
             tio.decode_report(bytes(newer))
         cap = tio.Capture(origin="bench", path="t", header={})
         cap.add_report(bytes(newer), 1)
         cap.add_report(tio.encode_report(tio.STATUS, 1, 1, 3, tio.body_status()), 2)
-        self.assertEqual(cap.unsupported, {"trace_format 2 (this tool reads 1)": 1})
+        self.assertEqual(cap.unsupported, {"trace_format 3 (this tool reads 1 and 2)": 1})
         self.assertEqual(len(cap.reports[0]), 1)
         v = val.validate(cap)
         self.assertFalse(v.passed)
@@ -791,6 +793,545 @@ class AquaMaiSessionTests(unittest.TestCase):
             written = report.write(analysis, self.capture, out)
             self.assertIn("notes.csv", written)
             self.assertIn("misses.csv", written)
+
+
+# --------------------------------------------------------------------------
+# FRAME_P (compact_frame_and_sof_sync.md): one report per plain frame
+
+
+def _record(frame_seq, raw, prev=None, **overrides):
+    """A frame record (trace_io.RECORD_KEYS) that continues `prev` plainly."""
+    rec = dict(frame_seq=frame_seq, raw=tuple(raw), rx_us=5_000_000, touch_bits=0, snapshot_seq=900,
+               isr_frames=40, reset_epoch=1, stale_epoch=2, config_epoch=3, pub_epoch=4,
+               lease_epoch=5, flags=0x81)
+    if prev is not None:
+        rec.update(rx_us=(prev["rx_us"] + 30_000) % tio.U32, snapshot_seq=prev["snapshot_seq"] + 2,
+                   isr_frames=(prev["isr_frames"] + 1) & 0xFFFF,
+                   **{k: prev[k] for k in ("reset_epoch", "stale_epoch", "config_epoch", "pub_epoch",
+                                           "lease_epoch", "flags")})
+    rec.update(overrides)
+    return rec
+
+
+def _two_reports(rec, trace_seq, send_us, game_path=0x04, boot_id=0xABCD1234):
+    a = tio.encode_report(tio.FRAME_A, trace_seq, rec["frame_seq"], send_us, tio.body_frame_a(rec["raw"]))
+    b = tio.encode_report(tio.FRAME_B, trace_seq + 1, rec["frame_seq"], send_us + 10, tio.body_frame_b(
+        rec["raw"], rec["rx_us"], rec["touch_bits"], publish_delay_us=300,
+        reset_epoch=rec["reset_epoch"], stale_epoch=rec["stale_epoch"], config_epoch=rec["config_epoch"],
+        flags=rec["flags"], isr_frames=rec["isr_frames"], snapshot_seq=rec["snapshot_seq"],
+        game_path=game_path, lease_epoch=rec["lease_epoch"], boot_id=boot_id,
+        pub_epoch=rec["pub_epoch"], send_fn=0x2000))
+    return [a, b]
+
+
+def _prev_frame(rec, boot_id=0xABCD1234):
+    """The Frame decode_frame_p chains to, as _assemble builds it from A+B."""
+    wire = _two_reports(rec, 0, 7_000_000, boot_id=boot_id)
+    a, b = (tio.decode_report(w) for w in wire)
+    return tio._two_report_frame(a, b, b.send_us)
+
+
+def _round_trip(rec, prev):
+    choice = tio.frame_p_for(rec, prev)
+    if choice is None:
+        return None, None
+    wire = tio.encode_frame_p(7, rec["frame_seq"], rec["touch_bits"], **choice)
+    report = tio.decode_report(wire, host_ns=123)
+    return choice, tio.decode_frame_p(report, _prev_frame(prev), game_path=0x04)
+
+
+class FramePEncodingTests(unittest.TestCase):
+    """The reference encoder (trace_io.frame_p_for, contract 1.1) against the
+    decoder (contract 1.2), without the native replay."""
+
+    def test_twelve_bit_packing_is_the_contract_layout(self):
+        values = [0xABC, 0x123] + [0] * 30 + [0xFFF, 0x801]
+        packed = tio.pack12(values)
+        self.assertEqual(len(packed), 51)
+        # b0 = f[2k] & 0xFF, b1 = f[2k] >> 8 | (f[2k+1] & 0x0F) << 4, b2 = f[2k+1] >> 4
+        self.assertEqual(packed[:3], bytes([0xBC, 0x3A, 0x12]))
+        self.assertEqual(packed[48:], bytes([0xFF, 0x1F, 0x80]))
+        self.assertEqual(tio.unpack12(packed, 0), tuple(values))
+        self.assertEqual((tio.sext12(0x800), tio.sext12(0x7FF), tio.sext12(0xFFF)), (-2048, 2047, -1))
+
+    def test_abs12_round_trips_at_shift_0_and_4(self):
+        prev = _record(99, [40000 + 3 * c for c in range(34)])
+        for raw, shift in (([7 + 120 * c for c in range(34)], 0),         # odd values, all <= 4095
+                           ([16 * (4095 - 100 * c) for c in range(34)], 4),   # up to 65520
+                           ([64 * c for c in range(34)], 4)):              # ctz 6: shift stops at 4
+            rec = _record(100, raw, prev, touch_bits=(1 << 33) | (1 << 5))
+            choice, frame = _round_trip(rec, prev)
+            self.assertEqual((choice["enc"], choice["shift"]), (tio.P_ABS12, shift), raw[:3])
+            self.assertEqual(frame.raw, tuple(raw))
+            self.assertEqual(frame.encoding, "ABS12")
+            self.assertEqual(frame.bits, rec["touch_bits"])
+        # an odd previous frame does not change the ABS12 shift
+        odd_prev = _record(99, [1] * 34)
+        choice, frame = _round_trip(_record(100, [8 * c for c in range(34)], odd_prev), odd_prev)
+        self.assertEqual((choice["enc"], choice["shift"]), (tio.P_ABS12, 3))
+
+    def test_delta12_signs_and_edges(self):
+        base = [40001 + 7 * c for c in range(34)]                          # odd: shift 0, > 4095
+        prev = _record(99, base)
+        deltas = [-2048, 2047, -1, 1, 0, -300, 300] + [c - 13 for c in range(27)]
+        rec = _record(100, [p + d for p, d in zip(base, deltas)], prev)
+        choice, frame = _round_trip(rec, prev)
+        self.assertEqual((choice["enc"], choice["shift"]), (tio.P_DELTA12, 0))
+        self.assertEqual(frame.raw, rec["raw"])
+        self.assertEqual(frame.encoding, "DELTA12")
+        for bad in (-2049, 2048):
+            over = _record(100, [base[0] + bad] + base[1:], prev)
+            self.assertIsNone(tio.frame_p_encoding(over["raw"], prev["raw"]), bad)
+            self.assertIsNone(tio.frame_p_for(over, prev), bad)
+        # shift 3: the same range in units of 8 (values >= 32768, so no ABS12)
+        base8 = [8 * (4200 + c) for c in range(34)]
+        prev8 = _record(99, base8)
+        edge = _record(100, [base8[0] - 2048 * 8, base8[1] + 2047 * 8] + base8[2:], prev8)
+        choice, frame = _round_trip(edge, prev8)
+        self.assertEqual((choice["enc"], choice["shift"]), (tio.P_DELTA12, 3))
+        self.assertEqual(frame.raw, edge["raw"])
+        self.assertIsNone(tio.frame_p_encoding([base8[0] + 2048 * 8] + base8[1:], base8))
+        # DELTA12 at shift 4 never happens: values that are all multiples of
+        # 16 always fit ABS12 at shift 4 (a 12-bit PSoC scan is always ABS12)
+        self.assertEqual(tio.frame_p_encoding([65520] * 34, [0] * 34)[:2], (tio.P_ABS12, 4))
+
+    def test_delta12_shift_comes_from_the_previous_frame_too(self):
+        raw = [40000 + 4 * c for c in range(34)]                           # ctz 2, ABS12 does not fit
+        for prev_raw, shift in (([40002 + 4 * c for c in range(34)], 1),   # ctz 1
+                                ([40000 + 8 * c for c in range(34)], 2),   # ctz 3: raw decides
+                                ([40001] + [40000] * 33, 0)):
+            prev = _record(99, prev_raw)
+            choice, frame = _round_trip(_record(100, raw, prev), prev)
+            self.assertEqual((choice["enc"], choice["shift"]), (tio.P_DELTA12, shift), shift)
+            self.assertEqual(frame.raw, tuple(raw))
+
+    def test_frames_that_need_two_reports(self):
+        prev = _record(99, [1000 + c for c in range(34)])
+        raw = [1001 + c for c in range(34)]
+        self.assertIsNotNone(tio.frame_p_for(_record(100, raw, prev), prev))
+        for why, rec in (
+                ("not the next frame", _record(101, raw, prev)),
+                ("no previous record", None),
+                ("CKPT_AFTER", _record(100, raw, prev, flags=0x81 | tio.FLAG_CKPT_AFTER)),
+                ("SYNC", _record(100, raw, prev, flags=0x81 | tio.FLAG_SYNC)),
+                ("RECORDS_LOST", _record(100, raw, prev, flags=0x81 | tio.FLAG_RECORDS_LOST)),
+                ("SIM changed", _record(100, raw, prev, flags=0x01)),
+                ("protocol changed", _record(100, raw, prev, flags=0x82)),
+                ("pub_epoch", _record(100, raw, prev, pub_epoch=5)),
+                ("stale_epoch", _record(100, raw, prev, stale_epoch=3)),
+                ("isr skipped a frame", _record(100, raw, prev, isr_frames=42)),
+                ("snapshot delta 0", _record(100, raw, prev, snapshot_seq=900)),
+                ("snapshot delta 256", _record(100, raw, prev, snapshot_seq=900 + 256)),
+                ("rx delta 65536", _record(100, raw, prev, rx_us=5_000_000 + 65536))):
+            self.assertIsNone(tio.frame_p_for(rec, None if rec is None else prev), why)
+        # the limits themselves still fit; isr_frames and rx_us wrap
+        for rec in (_record(100, raw, prev, snapshot_seq=900 + 255),
+                    _record(100, raw, prev, rx_us=5_000_000 + 65535)):
+            self.assertIsNotNone(tio.frame_p_for(rec, prev))
+        wrap_prev = _record(99, prev["raw"], isr_frames=0xFFFF, rx_us=tio.U32 - 100)
+        wrapped = _record(100, raw, wrap_prev)
+        self.assertEqual((wrapped["isr_frames"], wrapped["rx_us"]), (0, 29_900))
+        choice, frame = _round_trip(wrapped, wrap_prev)
+        self.assertEqual((choice["rx_delta"], frame.b["isr_frames"], frame.b["rx_us"]), (30_000, 0, 29_900))
+
+    def test_reconstructed_record_has_the_frame_b_fields(self):
+        prev = _record(0x1FF, [2000 + c for c in range(34)], snapshot_seq=tio.U32 - 1, flags=0x81)
+        rec = _record(0x200, [2001 + c for c in range(34)], prev, touch_bits=(1 << 32) | 0x8000_0001)
+        choice, frame = _round_trip(rec, prev)
+        self.assertEqual(choice["snapshot_delta"], 2)
+        wire = tio.encode_frame_p(9, rec["frame_seq"], rec["touch_bits"], **choice)
+        self.assertEqual((wire[3] & 0x03, wire[5], wire[6]), (0x01, 0x00, 2))   # t32, frame_seq & 0xFF
+        self.assertEqual(frame.frame_seq, 0x200)
+        self.assertEqual(frame.b["snapshot_seq"], 1)                  # wraps modulo 2^32
+        self.assertEqual(frame.bits, rec["touch_bits"])
+        self.assertEqual(frame.b["isr_frames"], rec["isr_frames"])
+        self.assertEqual(frame.epochs, (1, 2, 3))
+        self.assertEqual((frame.b["pub_epoch"], frame.b["lease_epoch"], frame.b["boot_id16"]), (4, 5, 0x1234))
+        self.assertEqual(frame.flags, 0x81)
+        self.assertEqual(frame.b["game_path"], 0x04)
+        # not on the wire
+        self.assertEqual((frame.send_us, frame.b["send_fn"], frame.b["publish_delay_us"]), (None, None, None))
+
+    def test_frame_p_is_dispatched_before_the_header_checks(self):
+        prev = _record(99, [3000 + c for c in range(34)])
+        rec = _record(100, [3001 + c for c in range(34)], prev, rx_us=prev["rx_us"] + 0x0101)
+        wire = tio.encode_frame_p(3, 100, 0, **tio.frame_p_for(rec, prev))
+        self.assertNotEqual(wire[5:8], bytes([0, tio.TRACE_FORMAT, 0]))   # would fail the old header rule
+        report = tio.decode_report(wire)
+        self.assertEqual((report.kind, report.kind_name, report.trace_seq), (tio.FRAME_P, "FRAME_P", 3))
+        self.assertEqual((report.frame_seq, report.send_us, report.trace_format), (None, None, None))
+        self.assertEqual(report.fields["frame_seq_lo"], 100)
+        for bad_kind in (0x80 | 5 << 3, 0x80 | 7 << 3, 0x80 | 0x04):     # shift 5..7, reserved bit 2
+            bad = bytearray(wire)
+            bad[3] = bad_kind
+            with self.assertRaises(tio.TraceFormatError):
+                tio.decode_report(bytes(bad))
+        cap = tio.Capture(origin="bench", path="p", header={})
+        cap.add_report(bytes(bad), 1)
+        self.assertEqual((len(cap.problems), cap.unsupported), (1, {}))
+
+    def test_status_bytes_60_to_63(self):
+        wire = tio.encode_report(tio.STATUS, 0, 1, 2, tio.body_status(
+            game_path=0x2C, sof_synced=1, sync_position=2, missed_collections=0xBEEF))
+        f = tio.decode_report(wire).fields
+        self.assertEqual((f["game_path"], f["sof_synced"], f["sync_position"], f["missed_collections"]),
+                         (0x2C, 1, 2, 0xBEEF))
+        self.assertEqual((wire[60], wire[61], wire[62], wire[63]), (0x2C, 0x05, 0xEF, 0xBE))
+        self.assertEqual(tio.SYNC_POSITION_US[f["sync_position"]], 467)
+        old = tio.decode_report(tio.encode_report(tio.STATUS, 0, 1, 2, tio.body_status())).fields
+        self.assertEqual((old["game_path"], old["sof_synced"], old["missed_collections"]), (0, 0, 0))
+
+
+def _records(count, first_fs=200, period_us=30_000):
+    """Frame records that all fit FRAME_P after the first (ABS12)."""
+    records, prev = [], None
+    for k in range(count):
+        raw = [2000 + ((k * 37 + c * 11) % 900) for c in range(34)]
+        rec = _record(first_fs + k, raw, prev, touch_bits=(k & 3) << 32 | k)
+        if prev is not None:
+            rec["rx_us"] = (prev["rx_us"] + period_us) % tio.U32
+        records.append(rec)
+        prev = rec
+    return records
+
+
+def _sequence(records, period_us=30_000, before=None):
+    """The reports a leased firmware sends for `records`, by the reference
+    encoder: a STATUS, then per frame FRAME_P where contract 1.1 allows it,
+    else FRAME_A + FRAME_B. before: {frame_seq: [report]} sent right before
+    that frame. trace_seq runs without gaps. Returns [(host_ns, report,
+    frame_seq or None)]."""
+    before = before or {}
+    out = []
+    send = 7_000_000
+
+    def emit(host, report, fs):
+        report = bytearray(report)
+        report[4] = len(out) & 0xFF
+        out.append((host, bytes(report), fs))
+
+    emit(9_000_000_000, tio.encode_report(tio.STATUS, 0, records[0]["frame_seq"] - 1, send,
+                                          tio.body_status(boot_id=0xABCD1234, uptime_ms=send // 1000,
+                                                          game_path=0x04)), None)
+    for k, rec in enumerate(records):
+        host = 10_000_000_000 + k * period_us * 1000
+        for n, report in enumerate(before.get(rec["frame_seq"], ())):
+            emit(host - 100_000 + n, report, None)
+        choice = tio.frame_p_for(rec, records[k - 1]) if k else None
+        if choice is None:
+            for n, report in enumerate(_two_reports(rec, 0, send + k * period_us)):
+                emit(host + n * 1_000_000, report, rec["frame_seq"])
+        else:
+            emit(host, tio.encode_frame_p(0, rec["frame_seq"], rec["touch_bits"], **choice),
+                 rec["frame_seq"])
+    return out
+
+
+def _capture_from(entries):
+    cap = tio.Capture(origin="bench", path="sequence", header={})
+    for host_ns, report, _ in entries:
+        cap.add_report(report, host_ns)
+    return cap
+
+
+def _load_monitor():
+    spec = importlib.util.spec_from_file_location("touch_hid_monitor",
+                                                  ROOT / "scripts" / "touch_hid_monitor.py")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (ImportError, ValueError) as exc:     # ctypes.wintypes off Windows
+        raise unittest.SkipTest(f"touch_hid_monitor.py does not import here: {exc}")
+    return module
+
+
+class FramePChainTests(unittest.TestCase):
+    """Chaining rules of contract 1.2 on hand-built sequences."""
+
+    def test_sequence_decodes_exactly(self):
+        records = _records(12)
+        seg = tio.segments(_capture_from(_sequence(records)))[0]
+        self.assertEqual(sorted(seg.frames), [r["frame_seq"] for r in records])
+        self.assertEqual(tio.frame_encodings(seg),
+                         {tio.TWO_REPORT: 1, "ABS12": 11, "DELTA12": 0, "P_undecodable": 0})
+        for rec in records:
+            f = seg.frames[rec["frame_seq"]]
+            self.assertEqual((f.raw, f.bits, f.b["snapshot_seq"], f.b["rx_us"], f.b["isr_frames"]),
+                             (rec["raw"], rec["touch_bits"], rec["snapshot_seq"], rec["rx_us"],
+                              rec["isr_frames"]))
+
+    def test_a_lost_record_breaks_the_chain_until_the_next_two_report_frame(self):
+        records = _records(12)
+        records[8]["flags"] |= tio.FLAG_CKPT_AFTER          # frame 208: FRAME_A + FRAME_B
+        entries = _sequence(records)
+        lost = [e for e in entries if e[2] != 204]
+        seg = tio.segments(_capture_from(lost))[0]
+        self.assertEqual(sorted(seg.frames), [200, 201, 202, 203, 208, 209, 210, 211])
+        self.assertEqual(seg.p_undecodable, {"chain": 3})                 # 205, 206, 207
+        self.assertEqual(tio.frame_encodings(seg)["P_undecodable"], 3)
+        for fs in sorted(seg.frames):
+            self.assertEqual(seg.frames[fs].raw, records[fs - 200]["raw"], fs)
+        v = val.validate(_capture_from(lost))
+        transport = next(c for c in v.checks if c.name == "transport")
+        self.assertEqual(transport.status, val.WARN)
+        self.assertIn("FRAME_P not decodable 3 (chain 3)", transport.detail)
+        t = v.segments[0].transport
+        self.assertEqual((t["trace_seq_missing"], t["frames_not_recorded_in_span"]), (1, 4))
+        # A lost FRAME_B: its FRAME_A alone is no record to continue.
+        records[4]["flags"] |= tio.FLAG_CKPT_AFTER          # frame 204: FRAME_A + FRAME_B
+        entries = _sequence(records)
+        no_b = [e for e in entries if not (e[2] == 204 and e[1][3] == tio.FRAME_B)]
+        seg = tio.segments(_capture_from(no_b))[0]
+        self.assertEqual(sorted(seg.frames), [200, 201, 202, 203, 208, 209, 210, 211])
+        self.assertEqual((seg.p_undecodable, seg.orphans), ({"chain": 3}, {"FRAME_A": 1}))
+
+    def test_game_path_comes_from_the_latest_frame_b_or_status(self):
+        records = _records(8)
+        status = tio.encode_report(tio.STATUS, 0, 203, 7_500_000, tio.body_status(
+            boot_id=0xABCD1234, uptime_ms=7_500, game_path=0x0D))
+        entries = _sequence(records, before={204: [status]})
+        seg = tio.segments(_capture_from(entries))[0]
+        self.assertEqual([seg.frames[fs].b["game_path"] for fs in range(200, 208)],
+                         [0x04] * 4 + [0x0D] * 4)
+        self.assertEqual(seg.statuses[-1].fields["game_path"], 0x0D)
+        # A lost report may have been a STATUS with a new value: unknown until
+        # the next FRAME_B or STATUS, while the frames still decode.
+        lost = [e for e in entries if e[1][3] != tio.STATUS or e[1][60] != 0x0D]
+        self.assertEqual(len(lost), len(entries) - 1)
+        seg = tio.segments(_capture_from(lost))[0]
+        self.assertEqual(sorted(seg.frames), list(range(200, 208)))
+        self.assertEqual([seg.frames[fs].b["game_path"] for fs in range(200, 208)],
+                         [0x04] * 4 + [None] * 4)
+        health = classify.link_health(seg, val.transport(seg))
+        self.assertEqual(health["game_path_frames"], {"heartbeat": 4, "unknown": 4})
+
+    def test_a_low_byte_that_aliases_after_256_lost_frames_is_not_decoded(self):
+        """256 FRAME_P lost and one STATUS: the trace_seq gap shows 1 report,
+        and frame 457 carries the low byte the chain expects of 201."""
+        records = _records(262, period_us=20_000)
+        extra = tio.encode_report(tio.STATUS, 0, 300, 9_000_000, tio.body_status(boot_id=0xABCD1234))
+        entries = _sequence(records, period_us=20_000, before={301: [extra]})
+        kept = [e for e in entries if not ((e[2] is not None and 200 < e[2] <= 456)
+                                           or e[1][3] == tio.STATUS and e[0] > 9_000_000_000)]
+        self.assertEqual(len(entries) - len(kept), 257)
+        seg = tio.segments(_capture_from(kept))[0]
+        self.assertEqual(tio.trace_seq_gaps(seg.reports), 1)
+        self.assertEqual(seg.reports[3].fields["frame_seq_lo"], 201 & 0xFF)
+        self.assertEqual(sorted(seg.frames), [200])
+        self.assertEqual(seg.p_undecodable, {"alias_guard": 1, "chain": 4})
+
+    def test_clock_fit_leaves_frame_p_out(self):
+        """FRAME_P has no send_us: its arrival must not reach the fit. Moving
+        every FRAME_P 10 s earlier (it would drag the lower envelope) changes
+        nothing."""
+        records = _records(300)
+        entries = _sequence(records)
+        seg = tio.segments(_capture_from(entries))[0]
+        samples, fns = clockfit.segment_samples(seg)
+        carriers = [r for r in seg.reports if r.kind != tio.FRAME_P]
+        self.assertEqual(len(samples), len(carriers))
+        self.assertLess(len(carriers), 10)
+        self.assertEqual(len(fns), 1)                       # frame 200's FRAME_B only
+        early = [(h - 10_000_000_000 if r[3] & tio.FRAME_P else h, r, fs) for h, r, fs in entries]
+        self.assertEqual(clockfit.segment_samples(tio.segments(_capture_from(early))[0]), (samples, fns))
+        self.assertTrue(all(s is None for s, r in zip(seg.send_us, seg.reports) if r.kind == tio.FRAME_P))
+
+
+class MonitorSummaryFramePTests(unittest.TestCase):
+    """scripts/touch_hid_monitor.py's live summary on FRAME_P (no device)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.monitor = _load_monitor()
+
+    def summary(self, entries):
+        summary = self.monitor.TraceSummary()
+        for _, report, _ in entries:
+            summary.feed(report)
+        return summary
+
+    def test_no_false_gaps_and_encodings_counted(self):
+        records = _records(40)
+        records[20]["flags"] |= tio.FLAG_CFG_PRECEDES        # one FRAME_A + FRAME_B in between
+        summary = self.summary(_sequence(records))
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps, summary.p_undecodable), (0, 0, 0))
+        self.assertEqual(dict(summary.records), {"two_report": 2, "ABS12": 38})
+        self.assertEqual(summary.frame_seq, 239)
+        line = summary.line()
+        self.assertIn("FRAME_P=38", line)
+        self.assertIn("records two_report=2 ABS12=38 DELTA12=0 p_undecodable=0", line)
+        self.assertIn('"game_path": 4', line)
+
+    def test_a_lost_record_is_one_gap_and_undecodable_frames(self):
+        records = _records(40)
+        records[20]["flags"] |= tio.FLAG_CFG_PRECEDES
+        summary = self.summary([e for e in _sequence(records) if e[2] != 210])
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps), (1, 1))
+        self.assertEqual(summary.p_undecodable, 9)            # 211..219, until 220's FRAME_A + FRAME_B
+        self.assertEqual(summary.frame_seq, 239)
+
+
+@unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+class FramePCaptureTests(unittest.TestCase):
+    """A synthetic capture whose producer writes FRAME_P where contract 1.1
+    allows it: low idle raw values give ABS12, presses DELTA12, onsets, sync
+    points, checkpoints and CFG frames FRAME_A + FRAME_B. Two game_path
+    changes arrive between FRAME_P frames, so only STATUS can carry them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = working_engine()
+        cls.scenario = synth.Scenario(frame_p=True, base_range=(1000, 3000),
+                                      game_path_changes={300: 0x05, 700: 0x0C})
+        cls.truth = synth.generate(cls.scenario, cls.engine)
+        cls.boot = cls.truth.boots[0]
+        cls.capture = _capture(cls.truth)
+        cls.validation = val.validate(cls.capture, detail=True)
+        cls.seg = cls.validation.segments[0].segment
+
+    def test_mixed_trace_decodes_to_exactly_the_encoded_frames(self):
+        seg, boot = self.seg, self.boot
+        self.assertEqual(self.capture.problems, [])
+        self.assertEqual(sorted(seg.frames), [i + 1 for i in boot.recorded])
+        counts = collections.Counter(boot.encodings.values())
+        self.assertTrue(all(counts[k] > 100 for k in (tio.TWO_REPORT, "ABS12", "DELTA12")), counts)
+        self.assertEqual(tio.frame_encodings(seg), {**counts, "P_undecodable": 0})
+        for i in boot.recorded:
+            f, rec = seg.frames[i + 1], boot.records[i]
+            self.assertEqual(f.encoding, boot.encodings[i], i)
+            self.assertEqual((f.raw, f.bits, f.b["snapshot_seq"], f.b["rx_us"]),
+                             (rec["raw"], rec["touch_bits"], rec["snapshot_seq"], rec["rx_us"]), i)
+            self.assertEqual((f.b["isr_frames"], f.epochs, f.b["pub_epoch"], f.flags & 0x83),
+                             (rec["isr_frames"], (rec["reset_epoch"], rec["stale_epoch"],
+                                                  rec["config_epoch"]), rec["pub_epoch"],
+                              rec["flags"] & 0x83), i)
+        self.assertEqual(seg.orphans, {})
+        self.assertEqual(tio.trace_seq_gaps(seg.reports), 0)
+
+    def test_replay_and_joins_work_unchanged(self):
+        v = self.validation
+        self.assertTrue(v.passed, [c.__dict__ for c in v.checks])
+        rep = v.segments[0].replay
+        self.assertTrue(rep.exact)
+        self.assertEqual(rep.ops, {"R": 1, "S": 1, "C": 1})
+        self.assertEqual(rep.unsynced_frames, 0)
+        for fs, bits in rep.bits.items():
+            self.assertEqual(bits, self.boot.bits[fs - 1], fs)
+        analysis = report.analyze(self.capture, v)
+        sa = analysis.segments[0]
+        self.assertGreater(sa.mode1.matched, 5000)
+        self.assertEqual(sa.mode1.mismatched, [])
+        self.assertEqual(sorted(p.kind for p in sa.pubs if p.kind != "frame"), ["reset", "stale"])
+        estimated = [p for p in sa.pubs if p.estimated]
+        self.assertEqual(len(estimated), sum(1 for e in self.boot.encodings.values() if e != tio.TWO_REPORT))
+        self.assertTrue(all(p.frame.encoding != tio.TWO_REPORT for p in estimated))
+        self.assertEqual(sa.health["transport"]["frame_encodings"]["P_undecodable"], 0)
+
+    def test_game_path_changes_reach_frame_p_through_status(self):
+        seg, boot = self.seg, self.boot
+        for i in boot.recorded:
+            self.assertEqual(seg.frames[i + 1].b["game_path"], boot.game_path[i], i)
+        # frames whose value changed since the previous frame record, and both
+        # are FRAME_P: only a STATUS in between can have told the decoder
+        switched = [i for i in boot.recorded if i - 1 in boot.game_path
+                    and boot.game_path[i] != boot.game_path[i - 1]
+                    and boot.encodings[i] != tio.TWO_REPORT]
+        self.assertGreaterEqual(len(switched), 1)
+        self.assertEqual({s.fields["game_path"] for s in seg.statuses}, {0x04, 0x05, 0x0C})
+
+    def test_clock_fit_uses_only_reports_with_send_us(self):
+        seg = self.seg
+        samples, fns = clockfit.segment_samples(seg)
+        p_reports = sum(1 for r in seg.reports if r.kind == tio.FRAME_P)
+        self.assertGreater(p_reports, 500)
+        self.assertEqual(len(samples), len(seg.reports) - p_reports)
+        self.assertEqual(len(fns), sum(1 for e in self.boot.encodings.values() if e == tio.TWO_REPORT))
+        fit = self.validation.segments[0].fit
+        self.assertLess(abs(fit.drift_ppm - self.scenario.drift_ppm), 5)
+        self.assertLess(fit.residual_us["p1"], 100)
+        self.assertLess(abs(fit.sof["diff_ppm"]), 60)
+
+    def test_monitor_summary_has_no_false_gaps(self):
+        summary = _load_monitor().TraceSummary()
+        for _, report_bytes in self.truth.records:
+            summary.feed(report_bytes)
+        counts = collections.Counter(self.boot.encodings.values())
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps, summary.p_undecodable), (0, 0, 0))
+        self.assertEqual(dict(summary.records), dict(counts))
+
+    def test_a_lost_frame_p_is_reported_not_decoded_wrong(self):
+        """Drop the report of a DELTA12 frame followed by more FRAME_P: those
+        are undecodable until the next FRAME_A + FRAME_B, and everything that
+        does decode is still the truth."""
+        boot = self.boot
+        rec = boot.recorded
+        pos = next(k for k in range(len(rec) - 3)
+                   if rec[k + 3] == rec[k] + 3 and boot.encodings[rec[k]] == "DELTA12"
+                   and all(boot.encodings[rec[k + j]] != tio.TWO_REPORT for j in (1, 2, 3)))
+        lost = rec[pos]                                   # frame index; frame_seq lost + 1
+        resume = next(i for i in rec[pos + 1:] if boot.encodings[i] == tio.TWO_REPORT)
+        undecodable = [i for i in rec[pos + 1:] if i < resume]
+        drop = self._arrival_of(lost + 1)
+        records = [(h, r) for h, r in self.truth.records if h != drop]
+        self.assertEqual(len(records), len(self.truth.records) - 1)
+        cap = tio.Capture(origin="bench", path="lossy", header={})
+        for h, r in records:
+            cap.add_report(r, h)
+        seg = tio.segments(cap)[0]
+        self.assertEqual(seg.p_undecodable, {"chain": len(undecodable)})
+        missing = {lost} | set(undecodable)
+        self.assertEqual(sorted(seg.frames), [i + 1 for i in rec if i not in missing])
+        for fs, f in seg.frames.items():
+            self.assertEqual((f.raw, f.bits), (boot.records[fs - 1]["raw"], boot.records[fs - 1]["touch_bits"]))
+        v = val.validate(cap)
+        self.assertTrue(v.passed)                          # a WARN, and the rest still replays
+        self.assertTrue(v.segments[0].replay.exact)
+        self.assertIn(f"FRAME_P not decodable {len(undecodable)}",
+                      next(c.detail for c in v.checks if c.name == "transport"))
+        summary = _load_monitor().TraceSummary()
+        for _, r in records:
+            summary.feed(r)
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps, summary.p_undecodable),
+                         (1, 1, len(undecodable)))
+
+    def _arrival_of(self, frame_seq):
+        """Host time of the FRAME_P of frame_seq in the truth records."""
+        current = None
+        for h, r in self.truth.records:
+            if r[2] != 2:
+                continue
+            if r[3] == tio.FRAME_B:
+                current = int.from_bytes(r[8:12], "little")
+            elif r[3] & tio.FRAME_P and current is not None:
+                current += 1
+                if current == frame_seq:
+                    return h
+        raise AssertionError(frame_seq)
+
+    def test_aquamai_session_with_frame_p(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "session"
+            _aquamai_session(folder, self.truth)
+            cap = tio.load(folder)
+        seg = tio.segments(cap)[0]
+        self.assertEqual(sorted(seg.frames), [i + 1 for i in self.boot.recorded])
+        self.assertEqual(seg.p_undecodable, {})
+
+
+class FormatOneTests(unittest.TestCase):
+    def test_format_1_status_has_no_game_path_or_sync_fields(self):
+        """Firmware before FRAME_P sends trace_format 1 with STATUS 60..63
+        zero: those read as unknown, the rest as before."""
+        body = tio.body_status(game_path=0x04, sof_synced=1, missed_collections=7)
+        old = bytearray(tio.encode_report(tio.STATUS, 0, 1, 2, body))
+        old[6] = 1
+        rep = tio.decode_report(bytes(old))
+        for name in tio.STATUS_FORMAT2_FIELDS:
+            self.assertNotIn(name, rep.fields)
+        self.assertIn("boot_id", rep.fields)
+        rep2 = tio.decode_report(tio.encode_report(tio.STATUS, 0, 1, 2, body))
+        self.assertEqual((rep2.trace_format, rep2.fields["game_path"], rep2.fields["sof_synced"],
+                          rep2.fields["missed_collections"]), (2, 0x04, 1, 7))
 
 
 if __name__ == "__main__":

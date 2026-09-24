@@ -107,6 +107,7 @@ def edge_rows(analysis):
             rows.append({"source": seg.source, "boot": seg.label, "zone": e.zone, "edge": e.kind,
                          "via": p.kind, "frame_seq": p.frame_seq, "snapshot_seq": p.seq,
                          "decision_us": p.device_us,
+                         "decision_estimated": int(p.estimated),
                          "host_ms": round(p.host_ns / 1e6, 3) if p.host_ns is not None else "",
                          "contiguous": int(e.contiguous),
                          "onset_below_fs": b.below_fs if b else "",
@@ -242,6 +243,10 @@ def render(analysis, capture):
     for sa in analysis.segments:
         seg = sa.result.segment
         out.append(f"<h2>{_e(seg.label)}{' (SIM)' if seg.sim else ''}</h2>")
+        enc = tio.frame_encodings(seg)
+        out.append(f"<p class=muted>frame records: {enc[tio.TWO_REPORT]} FRAME_A+B, {enc['ABS12']} "
+                   f"FRAME_P ABS12, {enc['DELTA12']} FRAME_P DELTA12; {enc['P_undecodable']} FRAME_P "
+                   "not decodable (previous record lost)</p>")
         rep = sa.result.replay
         if rep and rep.divergences:
             out.append("<h3>First divergences</h3>")

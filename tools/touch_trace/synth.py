@@ -8,9 +8,18 @@ out exact against a known truth) and by `touch_trace synth` to try the tool
 without hardware. It is not a substitute for a real capture: the producer
 model follows the spec, so a firmware that deviates is caught only by real
 data.
+
+With Scenario.frame_p the producer writes a plain frame as one FRAME_P
+report where compact_frame_and_sof_sync.md 1.1 allows it (the decision is
+trace_io.frame_p_for, the reference encoder), else FRAME_A + FRAME_B.
+Scenario.game_path_changes changes what UsbTx stamps as game_path; a lease
+then gets a STATUS whenever the value differs from the last one a FRAME_B or
+STATUS carried (compact contract 2). The UsbTx slots stay the unsynced ones
+(slot 2 backlog >= 1, slot 3 backlog >= 3).
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field
 import random
@@ -24,6 +33,7 @@ SLOT_US = 5000
 # sync_reason bits. The firmware never sends 0x08 "loss": it resumes after a
 # loss with a checkpoint only (firmware contract 4.3).
 LEASE_START, RESYNC, CONFIG_CHANGE = 0x01, 0x02, 0x04
+GAME_PATH_DEFAULT = 0x04          # heartbeat active
 
 
 @dataclass
@@ -55,6 +65,10 @@ class Scenario:
     mode1: bool = True
     sim: bool = False
     fma: str = replay.DEFAULT_FMA
+    frame_p: bool = False                # one-report FRAME_P where contract 1.1 allows it
+    base_range: tuple = (43000, 47000)   # idle raw per channel is drawn from this range
+    # frame index -> game_path UsbTx stamps from that frame's time on (first boot)
+    game_path_changes: dict | None = None
 
 
 @dataclass
@@ -62,10 +76,17 @@ class BootTruth:
     boot_id: int
     bits: list                  # per frame index
     states: list                # per frame index, 288 B
-    recorded: list              # frame indexes whose FRAME pair was recorded
+    recorded: list              # frame indexes whose frame record was written
     raw: list
     rx_us: list                 # true µs since boot
     rx_glitch: int | None = None    # frame index stamped 1000 µs early
+    # frame index -> the frame record as written (wire values: rx_us with the
+    # glitch, u32 snapshot_seq, ...; trace_io.RECORD_KEYS)
+    records: dict = field(default_factory=dict)
+    # frame index -> trace_io.TWO_REPORT, "ABS12" or "DELTA12"
+    encodings: dict = field(default_factory=dict)
+    # frame index -> game_path at the submit of its FRAME_B / FRAME_P
+    game_path: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -95,7 +116,7 @@ def _auto_presses(sc, rng, frames):
 
 
 def _raw_frames(sc, rng, frames, presses):
-    base = [rng.randrange(43000, 47000) for _ in range(34)]
+    base = [rng.randrange(*sc.base_range) for _ in range(34)]
     noise = [rng.randrange(8, 60) for _ in range(34)]
     out = []
     for i in range(frames):
@@ -136,7 +157,9 @@ def _model(sc, engine, frames_raw, events):
 class _Sender:
     """UsbTx: one trace report in slot 2 of each 5 ms window, a second in
     slot 3 when at least 3 are waiting; STATUS, then checkpoint parts, then
-    the ring. Also emits the mode-1 pair at elapsed 0 and 1."""
+    the ring. Also emits the mode-1 pair at elapsed 0 and 1, and stamps
+    game_path: a STATUS becomes due when it differs from the last value a
+    FRAME_B or STATUS carried."""
 
     def __init__(self, sc, rng, records):
         self.sc, self.rng, self.records = sc, rng, records
@@ -147,6 +170,25 @@ class _Sender:
         self.mode1_seq = 0
         self.latest = (0, 0)       # (snapshot_seq, touch bits) for mode 1
         self.boot_offset_ns = sc.host_offset_ns
+        self.new_boot()
+
+    def new_boot(self):
+        self.game_path_changes = []        # (device µs, value), in time order
+        self.last_game_path = None         # last value sent in a FRAME_B or STATUS
+        self.status_factory = None         # when -> STATUS builder, while leased
+
+    def game_path_at(self, device_us):
+        times = [at for at, _ in self.game_path_changes]
+        i = bisect_right(times, device_us)
+        return self.game_path_changes[i - 1][1] if i else GAME_PATH_DEFAULT
+
+    def _game_path_status(self, when):
+        if self.status_factory is None or self.last_game_path is None:
+            return
+        if self.game_path_at(when) == self.last_game_path:
+            return
+        if not any(ready <= when for ready, _ in self.status):
+            self.queue("status", when, self.status_factory(when))
 
     def host_ns(self, device_us):
         """Arrival: the drifting device clock, then 20 µs .. 1 ms to the next
@@ -178,6 +220,8 @@ class _Sender:
         else:
             return
         report = build(self.trace_seq, when)
+        if report[3] in (tio.FRAME_B, tio.STATUS):
+            self.last_game_path = self.game_path_at(when)
         self.trace_seq = (self.trace_seq + 1) & 0xFF
         self.records.append((self.host_ns(when), report))
 
@@ -193,9 +237,11 @@ class _Sender:
                     self.records.append((self.host_ns(w + 1000 * part + 50), report))
                 self.mode1_seq = (self.mode1_seq + 1) & 0xFF
             slot2 = w + 2000 + self.rng.randrange(0, 40)
+            self._game_path_status(slot2)
             if self.backlog(slot2) >= 1:
                 self._send(slot2)
             slot3 = w + 3000 + self.rng.randrange(0, 40)
+            self._game_path_status(slot3)
             if self.backlog(slot3) >= 3:
                 self._send(slot3)
             self.window += SLOT_US
@@ -250,6 +296,11 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
     glitch = None
     irregular = {x for at in (sc.stale_at, sc.reset_at, sc.loss_at) if at is not None
                  for x in (at - 1, at, at + 1)} if first_boot else set()
+    sender.new_boot()
+    game_path_changes = (sc.game_path_changes or {}) if first_boot else {}
+    truth = BootTruth(boot_id=boot_id, bits=bits, states=states, recorded=recorded, raw=raw, rx_us=rx)
+    last_record = None          # the previous frame's record, if it was written in this lease
+    latest_fs = [0]
 
     def status_builder(frame_seq, uptime_us):
         fields = dict(uptime_ms=uptime_us // 1000, isr_frame_counter=isr, boot_id=boot_id,
@@ -257,8 +308,23 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
                       stale_epoch=stale_epoch, pub_epoch=pub_epoch, config_epoch=config_epoch,
                       lease_epoch=lease_epoch, ckpt_period=sc.ckpt_period, link_flags=3,
                       **counters)
-        return lambda seq, when: tio.encode_report(tio.STATUS, seq, frame_seq, when,
-                                                   tio.body_status(**fields))
+        return lambda seq, when: tio.encode_report(
+            tio.STATUS, seq, frame_seq, when,
+            tio.body_status(game_path=sender.game_path_at(when), **fields))
+
+    def frame_b_builder(index, fs, fields):
+        def build(seq, when):
+            game_path = sender.game_path_at(when)
+            truth.game_path[index] = game_path
+            return tio.encode_report(tio.FRAME_B, seq, fs, when, tio.body_frame_b(
+                send_fn=sender.fn_at(when), game_path=game_path, **fields))
+        return build
+
+    def frame_p_builder(index, fs, touch_bits, choice):
+        def build(seq, when):
+            truth.game_path[index] = sender.game_path_at(when)
+            return tio.encode_frame_p(seq, fs, touch_bits, **choice)
+        return build
 
     def publish(reason, frame_seq, when, bits_now):
         nonlocal pub_epoch, snapshot_seq
@@ -292,7 +358,11 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
             lease_epoch += 1
             sync |= LEASE_START
             next_status = t
+            sender.status_factory = lambda when: status_builder(latest_fs[0], when)
         sender.run_until(t)
+        if i in game_path_changes:
+            sender.game_path_changes.append((t, game_path_changes[i]))
+        latest_fs[0] = fs
         isr += 1 + (1 if rng.random() < 0.01 else 0)
         rx_us = t
         if (sc.rx_glitch_at is not None and glitch is None and i >= sc.rx_glitch_at
@@ -311,6 +381,7 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
                 config_epoch += 1
                 sync |= CONFIG_CHANGE
         if not leased:
+            last_record = None
             continue
         if next_status is not None and pub_t >= next_status:
             sender.queue("status", pub_t, status_builder(fs, pub_t))
@@ -355,8 +426,20 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
                 flags |= tio.FLAG_CKPT_AFTER
                 since_ckpt = 0
         if not emit_frame:
+            last_record = None
             continue
         recorded.append(i)
+        record = dict(frame_seq=fs, raw=tuple(raw[i]), rx_us=rx_us % tio.U32, touch_bits=bits[i],
+                      snapshot_seq=seq % tio.U32, isr_frames=isr & 0xFFFF, reset_epoch=reset_epoch,
+                      stale_epoch=stale_epoch, config_epoch=config_epoch, pub_epoch=pub_epoch,
+                      lease_epoch=lease_epoch, flags=flags)
+        choice = tio.frame_p_for(record, last_record) if sc.frame_p else None
+        last_record = truth.records[i] = record
+        if choice is not None:
+            truth.encodings[i] = tio.P_ENCODINGS[choice["enc"]]
+            sender.queue("ring", pub_t, frame_p_builder(i, fs, bits[i], choice))
+            continue
+        truth.encodings[i] = tio.TWO_REPORT
         body_a = tio.body_frame_a(raw[i])
         b_fields = dict(raw=raw[i], rx_us=rx_us, touch_bits=bits[i], publish_delay_us=delay,
                         reset_epoch=reset_epoch, stale_epoch=stale_epoch,
@@ -365,11 +448,10 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
                         pub_epoch=pub_epoch)
         sender.queue("ring", pub_t, lambda s, w, fs=fs, b=body_a:
                      tio.encode_report(tio.FRAME_A, s, fs, w, b))
-        sender.queue("ring", pub_t, lambda s, w, fs=fs, f=b_fields: tio.encode_report(
-            tio.FRAME_B, s, fs, w, tio.body_frame_b(send_fn=sender.fn_at(w), game_path=0x04, **f)))
+        sender.queue("ring", pub_t, frame_b_builder(i, fs, b_fields))
     sender.run_until(t + 400_000)
-    return BootTruth(boot_id=boot_id, bits=bits, states=states, recorded=recorded, raw=raw, rx_us=rx,
-                     rx_glitch=glitch)
+    truth.rx_glitch = glitch
+    return truth
 
 
 def _queue_cfg(sender, ready, fs, ident, sheet, thresholds, consts, config_epoch, lease_epoch, reason):
@@ -404,6 +486,7 @@ def generate(scenario=None, engine=None):
         sender.boot_offset_ns = last_host + 1_500_000_000 - int(sc.boot_uptime_us * 1000)
         sender.window, sender.trace_seq = None, 0
         sender.status.clear(), sender.ckpt.clear(), sender.ring.clear()
+        sender.new_boot()
         boots.append(_boot(sc, rng, engine, sender, boot_id=0x0BAD0001,
                            frames=sc.second_boot_frames, first_boot=False))
     records.sort(key=lambda r: r[0])

@@ -34,6 +34,9 @@ class Publish:
     host_ns: float | None
     kind: str                  # "frame" | "stale" | "reset"
     frame: object = None
+    # FRAME_P carries no publish_delay_us: device_us is rx + the segment's
+    # median delay of the frames that have one
+    estimated: bool = False
 
 
 @dataclass(slots=True)
@@ -55,11 +58,15 @@ def publishes(seg, fit=None):
     """Touch publishes of a boot segment in snapshot order, with whether each
     one directly follows the previous (nothing unrecorded in between)."""
     out = []
+    known = sorted(f.b["publish_delay_us"] for f in seg.frames.values()
+                   if f.b["publish_delay_us"] is not None)
+    typical = known[len(known) // 2] if known else 0
     for fs in sorted(seg.frames):
         f = seg.frames[fs]
-        dev = f.rx_us + f.b["publish_delay_us"]
+        delay = f.b["publish_delay_us"]
+        dev = f.rx_us + (typical if delay is None else delay)
         out.append(Publish(f.b["snapshot_seq"], f.bits, fs, f.b["pub_epoch"], dev,
-                           fit.to_host_ns(dev) if fit else None, "frame", f))
+                           fit.to_host_ns(dev) if fit else None, "frame", f, delay is None))
     for p in seg.publishes:
         fields = p.fields
         index = seg.reports.index(p)
