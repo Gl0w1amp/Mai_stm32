@@ -217,7 +217,9 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
             events.setdefault(sc.config_at, []).append(replay.op_config(changed, sc.sheet))
             cfg_at[sc.config_at] = changed
     bits, states = _model(sc, engine, raw, events)
-    consts = replay.parse_constants(engine.algo.header)
+    # CFG_CONST carries what the modelled firmware was built with, so an
+    # engine with overrides records a tuned build.
+    consts = engine.effective_constants
     const_values = [consts[name] for name in tio.CFG_CONST_NAMES]
     ident = _identity_fields(sc, boot_id)
 

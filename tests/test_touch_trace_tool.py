@@ -167,7 +167,9 @@ class SyntheticCaptureTests(unittest.TestCase):
             self.assertEqual(state[:tio.CKPT_COMPARED], boot.states[fs - 1][:tio.CKPT_COMPARED], fs)
         self.assertTrue(second.replay.exact)
         self.assertEqual(len(second.replay.spans), 1)
-        self.assertEqual(first.algo.label, f"working tree (FW_ALGO_HASH {first.segment.identity()['algo_hash']:08x})")
+        # FW_GIT_HASH (HEAD) when its capsense_core.c is the recorded blob, else
+        # the working tree: either way the core the capture was made with
+        self.assertEqual(first.algo.core, replay.working_tree_source().core)
         self.assertTrue(first.algo.reliable)
 
     def test_clock_fit_recovers_the_drift(self):
@@ -237,7 +239,10 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(first.frame_seq, ckpt)
         self.assertIn("baseline[9]", first.detail)
 
-    def test_cfg_const_mismatch_fails_unless_forced(self):
+    def test_cfg_const_drives_the_replay(self):
+        """A CFG_CONST value the firmware did not run with: the replay builds
+        with it, so the divergence shows up as a replay failure, and the header
+        difference is only a note."""
         cap = tio.read_bench_capture(self.path)
         for r in cap.reports[0]:
             if r.kind == tio.CFG_CONST:
@@ -246,9 +251,21 @@ class SyntheticCaptureTests(unittest.TestCase):
                 r.fields["consts"] = tuple(values)
         v = val.validate(cap)
         self.assertFalse(v.passed)
-        self.assertTrue(any(c.name == "constants" and "RELEASE_CONFIRM" in c.detail for c in v.checks))
-        forced = val.validate(cap, force=True)
-        self.assertTrue(forced.passed)
+        checks = {(c.name, c.scope): c for c in v.checks}
+        scope = v.segments[0].segment.label
+        self.assertEqual(checks[("constants", scope)].status, val.PASS)
+        self.assertIn("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES: firmware 3, header 2",
+                      checks[("constants", scope)].detail)
+        self.assertEqual(checks[("replay", scope)].status, val.FAIL)
+        self.assertEqual(v.segments[0].engine.effective_constants["CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES"], 3)
+
+    def test_cfg_const_records_of_one_boot_must_agree(self):
+        cap = tio.read_bench_capture(self.path)
+        const = next(r for r in cap.reports[0] if r.kind == tio.CFG_CONST)
+        const.fields["consts"] = (const.fields["consts"][0] + 1,) + const.fields["consts"][1:]
+        v = val.validate(cap)
+        self.assertTrue(any(c.name == "constants" and c.status == val.FAIL and "disagree" in c.detail
+                            for c in v.checks))
 
     def test_variant_threshold_changes_edges(self):
         sr = self.validation.segments[0]
@@ -264,8 +281,13 @@ class SyntheticCaptureTests(unittest.TestCase):
             self.assertEqual(cli.main(["validate", str(self.path)]), 0)
             self.assertEqual(cli.main(["info", str(self.path)]), 0)
             self.assertEqual(cli.main(["whatif"]), 2)
-            with self.assertRaises(SystemExit):
-                cli.main(["replay", str(self.path), "--define", "CAPSENSE_TOUCH_ENTER_CONFIRM=2"])
+            for define in ("CAPSENSE_TOUCH_ENTER_CONFIRM=2",
+                           # in the header, never read by capsense_core.c
+                           "CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES=1"):
+                with self.assertRaises(SystemExit):
+                    cli.main(["replay", str(self.path), "--define", define])
+            self.assertEqual(cli.main(["replay", str(self.path), "--define",
+                                       "CAPSENSE_LINK_STALE_RELEASE_MS=600"]), 0)
             self.assertEqual(cli.main(["replay", str(self.path), "--threshold", "B2=400"]), 0)
             target = Path(self.tmp.name) / "report"
             self.assertEqual(cli.main(["report", str(self.path), "--out", str(target)]), 0)
@@ -297,6 +319,107 @@ class SimCaptureTests(unittest.TestCase):
         self.assertEqual(classify.frame_intervals(seg), ([], 0))
 
 
+RELEASE = "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES"
+
+
+def _capture(truth):
+    cap = tio.Capture(origin="bench", path="synthetic", header={})
+    for host_ns, report_bytes in truth.records:
+        cap.add_report(report_bytes, host_ns)
+    return cap
+
+
+@unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+class TunedBuildTests(unittest.TestCase):
+    def test_a_build_with_a_tuned_header_replays_exactly(self):
+        """The recording firmware differs only in capsense_internal.h, so
+        FW_ALGO_HASH still finds its capsense_core.c; the replay must build
+        with the CFG_CONST values, not with this tree's header."""
+        engine = replay.Engine(replay.working_tree_source(), defines={RELEASE: 3})
+        truth = synth.generate(synth.Scenario(frames=500, config_at=None, loss_at=None, mode1=False),
+                               engine=engine)
+        v = val.validate(_capture(truth))
+        self.assertTrue(v.passed, [c.__dict__ for c in v.checks])
+        sr = v.segments[0]
+        self.assertTrue(sr.replay.exact and sr.replay.replayable)
+        self.assertEqual(sr.engine.effective_constants[RELEASE], 3)
+        self.assertEqual(sr.const_problems, [f"{RELEASE}: firmware 3, header 2"])
+        # the header's own value would not have replayed this capture
+        header_only = replay.walk(sr.segment, replay.Engine(sr.algo))
+        self.assertFalse(header_only.exact)
+
+
+@unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+class StaleVariantTests(unittest.TestCase):
+    """A 500 ms link stall before frame index 200 with an A4 press held at
+    full strength on frames 190..199 (the second press fills the first one's
+    ramp-down, so the hold is not already confirming its release); the
+    variant's stale releases come from the stall, not from the recorded
+    stale_epoch."""
+    STALL = 200
+
+    def capture(self, amplitude, thresholds=(2000,) * 34):
+        truth = synth.generate(synth.Scenario(
+            frames=300, presses=[(3, 190, 10, amplitude), (3, 199, 1, amplitude)],
+            thresholds=thresholds, stale_at=self.STALL, reset_at=None, config_at=None, loss_at=None,
+            mode1=False))
+        v = val.validate(_capture(truth))
+        self.assertTrue(v.passed, [c.__dict__ for c in v.checks])
+        return v.segments[0]
+
+    @staticmethod
+    def a4(run, fs):
+        row = next(r for r in run.rows if r[0] == fs)
+        return row[1] >> 3 & 1, row[2] >> 3 & 1, row[3]
+
+    def test_stale_timeout_is_a_what_if(self):
+        sr = self.capture(5000)
+        after = self.STALL + 1                      # frame_seq of the first frame after the stall
+        self.assertEqual(sr.segment.frames[after].epochs[1], 1)
+        same = replay.run_variant(sr.segment, sr.engine, replay.Variant())
+        self.assertEqual(same.ops["S"], 1)
+        self.assertTrue(all(fw == var and not approx for _, fw, var, approx in same.rows))
+        for timeout, stalls in ((50, 1), (600, 0)):
+            variant = replay.Variant(defines={replay.STALE_MS: timeout})
+            run = replay.run_variant(sr.segment, sr.engine.derive(defines=variant.defines), variant)
+            self.assertEqual(run.ops["S"], stalls, timeout)
+            differing = [fs for fs, fw, var, _ in run.rows if fw != var]
+            # without the stale release A4 stays in release-confirm one frame longer
+            self.assertEqual(differing, [] if stalls else [after], timeout)
+            if not stalls:
+                self.assertEqual(self.a4(run, after), (0, 1, False))
+
+    def test_a_stall_the_firmware_had_nothing_to_release_still_releases_the_variant(self):
+        thresholds = tuple(4000 if logical == 3 else 2000 for logical in range(34))
+        sr = self.capture(3000, thresholds)
+        self.assertEqual({f.epochs[1] for f in sr.segment.frames.values()}, {0})
+        variant = replay.Variant(thresholds={3: 1000})
+        run = replay.run_variant(sr.segment, sr.engine, variant)
+        self.assertEqual(run.ops["S"], 1)
+        self.assertEqual(self.a4(run, self.STALL), (0, 1, False))        # held by the variant
+        self.assertEqual(self.a4(run, self.STALL + 1), (0, 0, False))    # released by the stall
+        # the same variant with a timeout the 530 ms gap does not reach
+        variant.defines = {replay.STALE_MS: 600}
+        run = replay.run_variant(sr.segment, sr.engine.derive(defines=variant.defines), variant)
+        self.assertEqual(run.ops["S"], 0)
+        self.assertEqual(self.a4(run, self.STALL + 1), (0, 1, False))    # confirming its release
+
+    def test_link_stalled_rules(self):
+        def frame(fs, rx_ms, stale=0, pub=0):
+            return tio.Frame(frame_seq=fs, raw=(0,) * 34, bits=0,
+                             b={"reset_epoch": 0, "stale_epoch": stale, "config_epoch": 0,
+                                "pub_epoch": pub},
+                             send_us=0, host_ns=0, rx_us=int(rx_ms * 1000))
+        a = frame(1, 0)
+        self.assertEqual(replay.link_stalled(a, frame(2, 530, pub=1), 400, 400), (True, False))
+        self.assertEqual(replay.link_stalled(a, frame(2, 530), 400, 400), (False, False))
+        self.assertEqual(replay.link_stalled(a, frame(2, 530, pub=1), 400, 600), (False, False))
+        self.assertEqual(replay.link_stalled(a, frame(2, 530), 400, 500), (True, False))
+        self.assertEqual(replay.link_stalled(a, frame(2, 530), 400, 529), (True, True))
+        # not consecutive: the rx gap spans several frames, the recorded evidence decides
+        self.assertEqual(replay.link_stalled(a, frame(5, 530, stale=1), 400, 600), (True, False))
+
+
 @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
 class SourceSelectionTests(unittest.TestCase):
     def test_algo_hash_finds_an_older_revision(self):
@@ -322,6 +445,30 @@ class SourceSelectionTests(unittest.TestCase):
         self.assertFalse(missing.reliable)
         self.assertEqual(missing.label, "working tree")
         self.assertEqual(replay.resolve_algo(None, algo_rev="HEAD").rev, "HEAD")
+
+    def test_git_hash_wins_when_its_core_is_the_recorded_blob(self):
+        """A header-only commit (c578038 changed capsense_internal.h, not
+        capsense_core.c) shares its core blob with an older commit; the build's
+        own FW_GIT_HASH is the revision whose header goes with it."""
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+        for commit in git("log", "--format=%H", "--", replay.HEADER_PATH).split():
+            blob = git("rev-parse", f"{commit}:{replay.CORE_PATH}")
+            parent = subprocess.run(["git", "rev-parse", f"{commit}^:{replay.CORE_PATH}"], cwd=ROOT,
+                                    capture_output=True, text=True).stdout.strip()
+            if parent == blob:
+                break
+        else:
+            self.skipTest("no header-only commit in this history")
+        ident = {"id_flags": tio.ID_FLAG_ALGO_HASH | tio.ID_FLAG_DIRTY_KNOWN, "crc32": 1,
+                 "algo_hash": int(blob[:8], 16), "git_hash": commit[:8]}
+        src = replay.resolve_algo(ident)
+        self.assertEqual(src.rev, commit)
+        self.assertTrue(src.reliable)
+        self.assertEqual(src.header, subprocess.check_output(
+            ["git", "show", f"{commit}:{replay.HEADER_PATH}"], cwd=ROOT, text=True))
+        self.assertNotEqual(replay._blob_hits(blob[:8])[0][0], commit)
 
 
 def _aquamai_session(folder, truth):

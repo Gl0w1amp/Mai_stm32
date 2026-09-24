@@ -338,19 +338,51 @@ void capsense_trace_export_state(uint8_t *out)
             self.assertEqual(chunk[5:293], chunk[293:581])
 
 
-class GuardTests(unittest.TestCase):
+class GuardTests(ReplayCase):
     def test_define_needs_the_exact_macro_name(self):
-        constants = replay.parse_constants(source(replay.HEADER_PATH))
-        self.assertEqual(replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=3", constants),
+        known = self.engine.referenced
+        self.assertEqual(replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=3", known),
                          ("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES", 3))
         for bad in ("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLE=3", "capsense_touch_release_confirm_samples=3",
                     "TOUCH_RELEASE_CONFIRM_SAMPLES=3", "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES"):
             with self.assertRaises(replay.DefineError):
-                replay.parse_define(bad, constants)
+                replay.parse_define(bad, known)
         with self.assertRaises(replay.DefineError):
-            replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=three", constants)
-        self.assertEqual(replay.parse_define("CAPSENSE_NOT_A_CONSTANT=1", constants, force=True),
+            replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=three", known)
+        self.assertEqual(replay.parse_define("CAPSENSE_NOT_A_CONSTANT=1", known, force=True),
                          ("CAPSENSE_NOT_A_CONSTANT", 1))
+
+    def test_define_refuses_header_macros_the_decision_never_reads(self):
+        """They would build, change nothing and read as 'no difference'."""
+        header = replay.parse_constants(source(replay.HEADER_PATH))
+        known = set(self.engine.referenced)
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", self.engine.module, flags=re.DOTALL)
+        for name in header:
+            self.assertEqual(name in known, re.search(rf"\b{name}\b", code) is not None, name)
+        for name in tio.CFG_CONST_NAMES:
+            self.assertIn(name, known)
+        unread = sorted(set(header) - known)
+        self.assertIn("CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES", unread)
+        for name in unread:
+            with self.assertRaises(replay.DefineError):
+                replay.parse_define(f"{name}=1", self.engine.referenced)
+
+    def test_recorded_constants_override_the_header(self):
+        release = "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES"
+        header = replay.parse_constants(source(replay.HEADER_PATH))
+        recorded = {name: header[name] for name in tio.CFG_CONST_NAMES}
+        recorded[release] = header[release] + 1
+        engine = replay.Engine(self.algo, native=self.native, recorded=recorded)
+        self.assertEqual(engine.constants[release], header[release] + 1)
+        self.assertIn(f"{release}={header[release] + 1}", engine.defines())
+        self.assertEqual(engine.header_differences(),
+                         [f"{release}: firmware {header[release] + 1}, header {header[release]}"])
+        self.assertEqual(engine.unrecorded_referenced(), [])
+        what_if = engine.derive(defines={"CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES": 2})
+        self.assertEqual(what_if.constants[release], header[release] + 1)
+        self.assertEqual(what_if.effective_constants["CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES"], 2)
+        self.assertEqual(what_if.constants["CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES"],
+                         header["CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES"])
 
     def test_cfg_const_names_are_header_macros(self):
         constants = replay.parse_constants(source(replay.HEADER_PATH))

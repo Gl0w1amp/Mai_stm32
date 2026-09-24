@@ -55,11 +55,14 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
   variant and `report` refuse a failing capture unless `--force`.
 - `--algo-file F [--header-file H]` or `--algo-rev REV` replay a specific
   `capsense_core.c` instead of the one CFG_ID names.
-- `--define` takes the **exact** macro name of `Core/Inc/capsense_internal.h`
-  (e.g. `CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=3`); a name that is not in the
-  header is refused (a typo would build, change nothing and look like a
-  finding). `--threshold` takes a zone (`A1`..`E8`) or logical index 0..33.
-  `--sheet` takes 34 channel numbers (JSON list or whitespace separated).
+- `--define` takes the **exact** name of a constant that `capsense_core.c`
+  reads (e.g. `CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=3`,
+  `CAPSENSE_LINK_STALE_RELEASE_MS=600`). A typo, or a header macro the
+  decision never reads (`CAPSENSE_DEBUG_*`, `CAPSENSE_UART_*`,
+  `CAPSENSE_AMBIGUOUS_CHECKSUM_LOCK_FRAMES`), is refused: it would build,
+  change nothing and look like a finding. `--threshold` takes a zone
+  (`A1`..`E8`) or logical index 0..33. `--sheet` takes 34 channel numbers
+  (JSON list or whitespace separated).
 - `synth` writes a synthetic bench capture (see below) to try the tool
   without hardware.
 - `whatif` (game-level what-if) exits 2: not implemented, see "Not yet".
@@ -68,15 +71,22 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
 
 - **Source.** From the trace's CFG_ID: `FW_ALGO_HASH` (the first 8 hex digits
   of the `capsense_core.c` blob id at build time; it also covers dirty and
-  unscripted builds) is looked up in the working tree and in
-  `git log --all`; failing that `FW_GIT_HASH`. The identity is "unreliable"
-  (a WARN, not a failure) when the CRC is 0, the build is dirty without an
-  algorithm hash, or nothing matches; self-validation then decides.
+  unscripted builds). If `FW_GIT_HASH` names a commit whose `capsense_core.c`
+  is that blob, that commit is used (header-only commits such as c578038
+  exist, so only the build's own revision has the matching header); else the
+  working tree, else the newest commit in `git log --all` that introduced the
+  blob; failing all that `FW_GIT_HASH`. The identity is "unreliable" (a WARN,
+  not a failure) when the CRC is 0, the build is dirty without an algorithm
+  hash, or nothing matches; self-validation then decides.
 - **Build.** `replay.py` strips the includes of `capsense_core.c`, splices it
   into `tests/native/capsense_replay.c` (`NativeBuilder.build(...,
-  cflags=("-ffp-contract=off",))`) and passes every `CAPSENSE_*` integer macro
-  of the header **as a `-D` define parsed by its exact name**; the header is
-  never spliced, so a what-if can override exactly one constant.
+  cflags=("-ffp-contract=off",))`) and passes every constant **as a `-D`
+  define by its exact name**: the 24 the trace records in CFG_CONST with the
+  recorded value, every other `CAPSENSE_*` integer macro of the header with
+  the header's. `FW_ALGO_HASH` covers `capsense_core.c` only, so a build with
+  a tuned `capsense_internal.h` (a local edit, a header-only commit, an older
+  release analysed on a newer tree) replays with what it was built with. The
+  header is never spliced, so a what-if can override exactly one constant.
 - **Float.** The B/C/E baseline update `b*0.8f + raw*0.2f` is the only float
   in the module (a guard refuses any other). The target computes it as
   `vmul` (raw product, rounded) + `vfma` (one rounding) + truncation; the
@@ -89,9 +99,10 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
   the swapped-operand probe in `validate.py` are kept because they cost
   nothing, but a toolchain difference cannot show up in this expression.
 - **Ops.** The fixture reads a binary op stream: `C` thresholds + sheet,
-  `K` a 288-byte checkpoint, `R` reset, `S` stale release, `F` a frame (writes
-  the 5 packed touch bits), `D` the 288-byte state (the firmware's own
-  `capsense_trace_export_state()` when the module has it).
+  `K` a 288-byte checkpoint, `R` reset, `S` stale release (the last frame
+  exactly `CAPSENSE_LINK_STALE_RELEASE_MS` old, so it always fires), `F` a
+  frame (writes the 5 packed touch bits), `D` the 288-byte state (the
+  firmware's own `capsense_trace_export_state()` when the module has it).
 - **Walk.** Per source and MCU boot (split where `send_us` runs backwards or
   the boot_id changes), frames are keyed by `frame_seq`. A span starts at any
   complete CHECKPOINT whose `config_epoch` has a recorded CFG set. For each
@@ -104,7 +115,14 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
   `RECORDS_LOST` ends the span until the next usable checkpoint.
 - **Variants** start at each boot's first usable checkpoint and run free (no
   reload: checkpoints hold the recorded firmware's state). Frames after a
-  recording gap are marked approximate and left out of the summary.
+  recording gap are marked approximate and left out of the summary. A
+  variant's stale releases come from the link stalls, not from the recorded
+  `stale_epoch` (which only moves where the recorded firmware held
+  something): with the recorded timeout, every stale publish (a `pub_epoch`
+  step without a reset); with another `CAPSENSE_LINK_STALE_RELEASE_MS`, an
+  rx gap between two consecutive frames at least that long (within 3 ms of
+  the timeout the result is marked approximate: the firmware polls every
+  1 ms tick).
 
 ## Validation (`validate`)
 
@@ -112,7 +130,7 @@ py -B tools/touch_trace synth    OUT.mtrc.gz [--frames N] [--second-boot N] [--s
 |---|---|---|
 | transport | | trace_seq gaps, RECORDS_LOST, orphan FRAME halves, incomplete checkpoints, STATUS loss counters rising |
 | algorithm source | the source cannot be read | the identity cannot vouch for the source |
-| constants | CFG_CONST differs from the header, by exact name (unless `--force`) | |
+| constants | CFG_CONST records of one boot disagree | no CFG_CONST record (the header's values are used). A header that differs from CFG_CONST is a note: the replay uses the recorded values |
 | replay | any replayed frame's bits or any checkpoint differs; the first divergence names frame, zone and field | nothing replayable |
 | clock | | too few reports; SOF disagrees by more than 200 ppm |
 | hooks, recorder, frameclock (AquaMai) | | a hook missing or failing, capture buffer full, a FrameClock recompute outside max(2 ULP, 2 µs) |
@@ -174,7 +192,11 @@ change mid-hold, the exact-name define guard, the FMA rewrite guard) and
 `tests/test_touch_trace_tool.py` (wire format, bench file, boot split, a
 synthetic capture with a reset, a stale release, a config change, a recording
 loss, an MCU reset and an rx stamp glitch replaying at 100 %, divergence
-reporting, the clock fit, the AquaMai loader and joins, the CLI).
+reporting, the clock fit, the AquaMai loader and joins, the CLI). They also
+pin:
+
+- a build with a tuned header replaying exactly, the build's own
+  FW_GIT_HASH revision after a header-only commit, and stale-timeout variants;
 
 ## Not yet
 

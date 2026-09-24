@@ -111,7 +111,7 @@ def transport(seg):
     return out
 
 
-def validate(capture, algo_file=None, algo_rev=None, header_file=None, force=False,
+def validate(capture, algo_file=None, algo_rev=None, header_file=None,
              fma=replay.DEFAULT_FMA, detail=False, engine_cache=None):
     result = Validation(capture=capture)
     cache = engine_cache if engine_cache is not None else {}
@@ -144,23 +144,19 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None, force=Fal
         note = "; ".join(sr.algo.notes)
         result.add("algorithm source", PASS if sr.algo.reliable else WARN,
                    sr.algo.label + (f" ({note})" if note else ""), scope)
-        consts = next((c.consts for c in (seg.cfgs[fs] for fs in sorted(seg.cfgs))
-                       if tio.CFG_CONST in c.parts), None)
-        constants = replay.parse_constants(sr.algo.header)
-        if consts is not None:
-            sr.const_problems = replay.check_consts(constants, consts)
-            if sr.const_problems:
-                result.add("constants", WARN if force else FAIL,
-                           "CFG_CONST differs from the header: " + "; ".join(sr.const_problems[:4]),
-                           scope)
-                if not force:
-                    continue
-            else:
-                result.add("constants", PASS, "CFG_CONST equals the header, by exact name", scope)
-        key = (sr.algo.label, sr.algo.core, fma)
+        records = [seg.cfgs[fs].consts for fs in sorted(seg.cfgs) if tio.CFG_CONST in seg.cfgs[fs].parts]
+        consts = records[0] if records else None
+        key = (sr.algo.label, sr.algo.core, sr.algo.header, fma,
+               tuple(sorted(consts.items())) if consts else None)
         try:
-            sr.engine = cache.get(key) or replay.Engine(sr.algo, fma=fma)
+            sr.engine = cache.get(key) or replay.Engine(sr.algo, fma=fma, recorded=consts)
             cache[key] = sr.engine
+        except replay.AlgoSourceError as exc:
+            result.add("replay", FAIL, str(exc), scope)
+            continue
+        if not _check_constants(result, sr, records, scope):
+            continue
+        try:
             sr.replay = replay.walk(seg, sr.engine, detail=detail)
         except (replay.AlgoSourceError, RuntimeError) as exc:
             result.add("replay", FAIL, str(exc), scope)
@@ -207,11 +203,38 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None, force=Fal
     return result
 
 
+def _check_constants(result, sr, records, scope):
+    """The replay builds with the recorded CFG_CONST values (replay.Engine), so
+    a header that differs is a note, not a gate: it is what a tuned header, a
+    header-only commit or an older release looks like. Records of one boot
+    that disagree are a FAIL: the values are compile-time constants."""
+    engine = sr.engine
+    if not records:
+        result.add("constants", WARN, f"no CFG_CONST record: the constants come from {replay.HEADER_PATH} "
+                   f"at {sr.algo.label}", scope)
+        return True
+    if any(r != records[0] for r in records[1:]):
+        result.add("constants", FAIL, f"{len(records)} CFG_CONST records of one boot disagree", scope)
+        return False
+    sr.const_problems = engine.header_differences()
+    parts = [f"replay uses the {len(engine.recorded)} recorded CFG_CONST values"]
+    if sr.const_problems:
+        parts.append(f"the header at {sr.algo.label} differs: " + "; ".join(sr.const_problems[:4])
+                     + (f" (+{len(sr.const_problems) - 4} more)" if len(sr.const_problems) > 4 else ""))
+    else:
+        parts.append("they equal the header, by exact name")
+    unrecorded = engine.unrecorded_referenced()
+    if unrecorded:
+        parts.append(f"not in CFG_CONST, taken from the header: {', '.join(unrecorded)}")
+    result.add("constants", PASS, "; ".join(parts), scope)
+    return True
+
+
 def _toolchain_probe(seg, sr, fma):
     if fma != replay.DEFAULT_FMA or not any(d.what == "checkpoint" for d in sr.replay.divergences):
         return None
     try:
-        other = replay.walk(seg, replay.Engine(sr.algo, fma="fused-raw"))
+        other = replay.walk(seg, sr.engine.derive(fma="fused-raw"))
     except (replay.AlgoSourceError, RuntimeError):
         return None
     if other.exact and other.replayable:

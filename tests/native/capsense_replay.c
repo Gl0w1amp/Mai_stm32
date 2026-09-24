@@ -11,7 +11,10 @@
  *   'C' thr[34] u16 LE, sheet[34] u8  set Flash.touch_threshold/touch_sheet
  *   'K' state[288]                    load a firmware CHECKPOINT
  *   'R'                               capsense_reset_runtime_state()
- *   'S'                               link-stale handling, last frame 400 ms old
+ *   'S'                               link-stale handling, last frame exactly
+ *                                     CAPSENSE_LINK_STALE_RELEASE_MS old, so it
+ *                                     always fires: the tool sends it only
+ *                                     where it decided the link stalled
  *   'F' raw[34] u16 LE                publish one frame: capsense_check(),
  *                                     writes the 5-byte packed touch bits
  *   'D'                               writes the 288-byte state (the firmware's

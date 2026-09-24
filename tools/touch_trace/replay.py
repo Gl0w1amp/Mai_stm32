@@ -3,9 +3,11 @@
 The real Core/Src/capsense_core.c is spliced into tests/native/capsense_replay.c
 (tests/native_harness.py) and driven by a binary op stream, so the replay runs
 the firmware's own C, not a port:
-- every numeric constant of Core/Inc/capsense_internal.h is passed as a -D
-  define parsed by its exact name; a what-if may override one by that name and
-  nothing else (DefineError);
+- every numeric constant is passed as a -D define by its exact name: the 24
+  the trace records in CFG_CONST take the recorded value (a build with a tuned
+  header replays with what it was built with), the rest come from
+  Core/Inc/capsense_internal.h. A what-if may override a constant the module
+  actually reads, by that name and nothing else (DefineError);
 - the one float expression, the B/C/E baseline update, is rewritten to an
   exact emulation of what the target computes. The Cortex-M4 build emits
   vmul (raw * 0.2f, rounded), then vfma adding baseline * 0.8f with one final
@@ -14,7 +16,8 @@ the firmware's own C, not a port:
   the sum at most 43, so the only rounding is the cast to float. "fused-raw"
   is the operand-swapped alternative; validation tries it only to tell a
   toolchain mismatch from an algorithm divergence;
-- the source is chosen from the trace's CFG_ID (FW_ALGO_HASH, then
+- the source is chosen from the trace's CFG_ID (FW_GIT_HASH when its
+  capsense_core.c is the FW_ALGO_HASH blob, else FW_ALGO_HASH, then
   FW_GIT_HASH) unless --algo-file/--algo-rev say otherwise.
 """
 from __future__ import annotations
@@ -133,7 +136,13 @@ def resolve_algo(identity=None, algo_file=None, algo_rev=None, header_file=None)
     otherwise CFG_ID's FW_ALGO_HASH (a blob-id prefix of capsense_core.c, which
     also covers dirty and unscripted builds), then FW_GIT_HASH. `reliable` is
     False when the identity cannot vouch for the source; replay self-validation
-    then decides."""
+    then decides.
+
+    When FW_GIT_HASH names a commit whose capsense_core.c is the FW_ALGO_HASH
+    blob, that commit wins over the working tree and over the commit that
+    introduced the blob: header-only commits exist (c578038), so only the
+    build's own revision has the header that goes with the core. The recorded
+    CFG_CONST values still override the header's (Engine)."""
     if algo_file:
         return file_source(algo_file, header_file)
     if algo_rev:
@@ -148,8 +157,17 @@ def resolve_algo(identity=None, algo_file=None, algo_rev=None, header_file=None)
     dirty_known = bool(flags & tio.ID_FLAG_DIRTY_KNOWN)
     if identity.get("crc32", 0) == 0:
         notes.append("fw_header.crc32 is 0 (unscripted build)")
+    git_hash = identity.get("git_hash", "").strip()
+    commit = None
+    if git_hash and re.fullmatch(r"[0-9a-fA-F]{7,40}", git_hash):
+        commit = _git_ok("rev-parse", "--verify", "--quiet", f"{git_hash}^{{commit}}")
     if flags & tio.ID_FLAG_ALGO_HASH:
         prefix = f"{identity['algo_hash']:08x}"
+        commit_blob = _git_ok("rev-parse", "--verify", "--quiet", f"{commit}:{CORE_PATH}") if commit else None
+        if commit_blob and commit_blob.startswith(prefix):
+            src = rev_source(commit, label=f"FW_GIT_HASH {git_hash} (capsense_core.c = FW_ALGO_HASH {prefix})")
+            src.reliable, src.notes = not notes, notes
+            return src
         tree_blob = _git_ok("hash-object", CORE_PATH)
         if tree_blob and tree_blob.startswith(prefix):
             src = working_tree_source(notes)
@@ -165,9 +183,7 @@ def resolve_algo(identity=None, algo_file=None, algo_rev=None, header_file=None)
         notes.append(f"FW_ALGO_HASH {prefix} matches no capsense_core.c revision")
     elif dirty:
         notes.append("dirty build without FW_ALGO_HASH")
-    git_hash = identity.get("git_hash", "").strip()
     if git_hash and re.fullmatch(r"[0-9a-fA-F]{7,40}", git_hash) and not dirty:
-        commit = _git_ok("rev-parse", "--verify", "--quiet", f"{git_hash}^{{commit}}")
         if commit and not dirty_known:
             notes.append("FW_DIRTY not recorded: the build may carry local changes")
         if commit:
@@ -194,16 +210,17 @@ def parse_constants(header_text):
 
 
 def parse_define(text, known, force=False):
-    """'NAME=VALUE' -> (NAME, int). The name must appear verbatim in the
-    parsed header: a misspelt what-if would otherwise build and change
-    nothing, and look like a finding."""
+    """'NAME=VALUE' -> (NAME, int). `known` is Engine.referenced: the constants
+    the spliced capsense_core.c actually reads. A misspelt name, or a header
+    macro the decision never reads (CAPSENSE_DEBUG_*, CAPSENSE_UART_*), would
+    build, change nothing and look like a finding."""
     if "=" not in text:
         raise DefineError(f"--define {text!r}: expected NAME=VALUE")
     name, value = (part.strip() for part in text.split("=", 1))
     if name not in known and not force:
         near = [k for k in known if k.lower() == name.lower() or name.lower() in k.lower()]
         hint = f" (did you mean {', '.join(near[:3])}?)" if near else ""
-        raise DefineError(f"--define {name}: not a constant of {HEADER_PATH}{hint}")
+        raise DefineError(f"--define {name}: not a constant that {CORE_PATH} reads{hint}")
     try:
         number = int(value.rstrip("uU"), 0)
     except ValueError:
@@ -212,8 +229,10 @@ def parse_define(text, known, force=False):
 
 
 def check_consts(constants, cfg_consts):
-    """Compare the header the replay builds with to the CFG_CONST record. Both
-    sides are keyed by exact macro name."""
+    """Where the parsed header differs from the CFG_CONST record, by exact
+    macro name. Informational: the replay builds with the recorded values
+    (Engine), so a difference means the build's header was not this one (a
+    local tuning edit, a header-only commit, an older release)."""
     problems = []
     for name, value in cfg_consts.items():
         if name not in constants:
@@ -263,27 +282,58 @@ def builder():
     return _BUILDER
 
 
-class Engine:
-    """One compiled replay: a source, a define set and an FMA mode."""
+STALE_MS = "CAPSENSE_LINK_STALE_RELEASE_MS"
 
-    def __init__(self, algo, defines=None, fma=DEFAULT_FMA, native=None):
+
+class Engine:
+    """One compiled replay: a source, the recorded constants, a what-if define
+    set and an FMA mode.
+
+    - header_constants: every CAPSENSE_* integer macro of the source's header;
+    - recorded: the trace's CFG_CONST values, by exact name (empty without a
+      trace). They override the header's: FW_ALGO_HASH covers capsense_core.c
+      only, so a build with a tuned capsense_internal.h still finds its core
+      and would otherwise replay with the wrong constants;
+    - constants: what the recorded firmware was built with (header, then
+      recorded); effective_constants adds the what-if overrides."""
+
+    def __init__(self, algo, defines=None, fma=DEFAULT_FMA, native=None, recorded=None):
         self.algo = algo
         self.fma = fma
-        self.constants = parse_constants(algo.header)
-        if "CAPSENSE_LINK_STALE_RELEASE_MS" not in self.constants:
-            raise AlgoSourceError(f"{HEADER_PATH} at {algo.label} has no CAPSENSE_LINK_STALE_RELEASE_MS")
+        self.header_constants = parse_constants(algo.header)
+        self.recorded = dict(recorded or {})
+        self.constants = {**self.header_constants, **self.recorded}
+        if STALE_MS not in self.constants:
+            raise AlgoSourceError(f"{HEADER_PATH} at {algo.label} has no {STALE_MS}")
         self.overrides = dict(defines or {})
         self.module = prepare_module(algo.core, fma)
+        code = _strip_comments(self.module)
+        self.referenced = sorted(name for name in self.constants
+                                 if re.search(rf"\b{name}\b", code))
         self.fw_export = re.search(r"^\s*void\s+capsense_trace_export_state\s*\(", self.module,
                                    re.MULTILINE) is not None
         self.native = native or builder()
         self._exe = None
+
+    def derive(self, defines=None, fma=None):
+        """The same source and recorded constants with other what-if defines
+        or another FMA mode."""
+        return Engine(self.algo, defines=defines, fma=fma or self.fma, native=self.native,
+                      recorded=self.recorded)
 
     @property
     def effective_constants(self):
         values = dict(self.constants)
         values.update(self.overrides)
         return values
+
+    def header_differences(self):
+        return check_consts(self.header_constants, self.recorded)
+
+    def unrecorded_referenced(self):
+        """Constants the module reads that CFG_CONST does not carry: they come
+        from the header at the chosen revision, so a dirty build may differ."""
+        return [name for name in self.referenced if name not in self.recorded]
 
     def defines(self):
         out = [f"{name}={value}" for name, value in sorted(self.effective_constants.items())]
@@ -551,17 +601,46 @@ class VariantRun:
     variant: Variant
     rows: list = field(default_factory=list)   # (frame_seq, firmware bits, variant bits, approximate)
     start: int | None = None
+    ops: dict = field(default_factory=lambda: {"R": 0, "S": 0, "C": 0})
+
+
+# Touch_Task polls the stale handler once per 1 ms tick (TOUCH_REPORT_PERIOD_MS)
+# and takes a frame at the first poll after the ISR accepted it, so a gap this
+# close to the timeout may or may not have released.
+STALE_POLL_MARGIN_MS = 3.0
+
+
+def link_stalled(prev, cur, fw_timeout_ms, variant_timeout_ms):
+    """(stalled, uncertain): whether the link went stale between two recorded
+    frames under the variant's CAPSENSE_LINK_STALE_RELEASE_MS.
+
+    The recorded firmware's stall shows as a stale publish: pub_epoch steps
+    without a reset (the stale branch publishes once per stall, whether or not
+    it released anything; stale_epoch only moves when it did). That is the
+    evidence for the recorded timeout: a variant that still holds a touch the
+    firmware had already let go of gets its stale release too. For another
+    timeout the gap between the two frames' rx stamps decides; that needs the
+    two frames to be consecutive."""
+    stale_publish = cur.epochs[1] != prev.epochs[1] or (cur.b["pub_epoch"] - prev.b["pub_epoch"]) % 256 != 0
+    if variant_timeout_ms == fw_timeout_ms or cur.frame_seq != prev.frame_seq + 1:
+        return stale_publish, False
+    gap_ms = (cur.rx_us - prev.rx_us) / 1000.0
+    return gap_ms >= variant_timeout_ms, abs(gap_ms - variant_timeout_ms) < STALE_POLL_MARGIN_MS
 
 
 def run_variant(seg, engine, variant):
     """From the segment's first usable checkpoint, run free: no reload at later
     checkpoints (they hold the recorded firmware's state, not the variant's).
     Frames after a recording gap are still fed but marked approximate, since
-    the frames the variant missed would have changed its state."""
+    the frames the variant missed would have changed its state. Stale releases
+    come from link_stalled(), not from the recorded stale_epoch, which only
+    moves where the recorded firmware had something to release."""
     run = VariantRun(segment=seg, variant=variant)
+    fw_timeout = engine.constants[STALE_MS]
+    variant_timeout = engine.effective_constants[STALE_MS]
     ops = bytearray()
     order = []
-    prev_fs = prev_ep = None
+    prev_fs = prev_ep = prev = None
     approximate = False
     for fs in sorted(set(seg.frames) | set(seg.ckpts)):
         fr, ck = seg.frames.get(fs), seg.ckpts.get(fs)
@@ -571,7 +650,7 @@ def run_variant(seg, engine, variant):
                 continue
             thr, sheet = variant.apply(cfg)
             ops += op_config(thr, sheet) + op_ckpt(ck.payload)
-            run.start, prev_fs, prev_ep = fs, fs, ck.epochs
+            run.start, prev_fs, prev_ep, prev = fs, fs, ck.epochs, fr
             continue
         if fr is None:
             continue
@@ -580,17 +659,28 @@ def run_variant(seg, engine, variant):
         r, s, c = fr.epochs
         if r != prev_ep[0]:
             ops += OP_RESET
+            run.ops["R"] += 1
+        elif prev is not None:
+            stalled, uncertain = link_stalled(prev, fr, fw_timeout, variant_timeout)
+            approximate = approximate or uncertain
+            if stalled:
+                ops += OP_STALE
+                run.ops["S"] += 1
         elif s != prev_ep[1]:
+            # the start checkpoint had no FRAME record to read pub_epoch from
             ops += OP_STALE
+            run.ops["S"] += 1
+            approximate = approximate or variant_timeout != fw_timeout
         if c != prev_ep[2]:
             cfg = seg.config_for(fs, c)
             if cfg is not None:
                 ops += op_config(*variant.apply(cfg))
+                run.ops["C"] += 1
             else:
                 approximate = True
         ops += op_frame(fr.raw)
         order.append((fs, fr.bits, approximate))
-        prev_fs, prev_ep = fs, fr.epochs
+        prev_fs, prev_ep, prev = fs, fr.epochs, fr
     if order:
         out = _Output(engine.run(ops))
         for fs, fw_bits, approx in order:

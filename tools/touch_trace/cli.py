@@ -47,7 +47,7 @@ def _load(path):
 
 def _validate(capture, args, detail=False):
     return val.validate(capture, algo_file=args.algo_file, algo_rev=args.algo_rev,
-                        header_file=args.header_file, force=args.force, fma=args.fma, detail=detail)
+                        header_file=args.header_file, fma=args.fma, detail=detail)
 
 
 def _print_checks(validation):
@@ -187,14 +187,16 @@ def cmd_replay(args):
     for sr in v.segments:
         if sr.engine is None:
             continue
-        variant = _variant(args, sr.engine.constants)
+        variant = _variant(args, sr.engine.referenced)
         engine = sr.engine
         if variant.defines:
-            engine = replay.Engine(sr.algo, defines=variant.defines, fma=args.fma)
+            # keeps the recorded CFG_CONST values; the what-if overrides on top
+            engine = sr.engine.derive(defines=variant.defines)
         run = replay.run_variant(sr.segment, engine, variant)
         print(f"\n{sr.segment.label}: variant {variant.describe()} from frame {run.start}, "
-              f"{len(run.rows)} frames ({sum(1 for r in run.rows if r[3])} after a recording gap, "
-              "excluded below)")
+              f"{len(run.rows)} frames ({sum(1 for r in run.rows if r[3])} approximate: after a "
+              f"recording gap or a stall near the stale timeout, excluded below); "
+              f"ops R{run.ops['R']} S{run.ops['S']} C{run.ops['C']}")
         summary = variant_summary(run)
         if not summary:
             print("  no difference")
@@ -264,7 +266,7 @@ def main(argv=None):
     p = sub.add_parser("replay")
     p.add_argument("capture")
     p.add_argument("--define", action="append", metavar="NAME=VALUE",
-                   help="override one capsense_internal.h constant by its exact name")
+                   help="override one constant capsense_core.c reads, by its exact name")
     p.add_argument("--threshold", action="append", metavar="ZONE=VALUE",
                    help="override one zone's threshold (A1..E8 or 0..33)")
     p.add_argument("--sheet", help="34 channel numbers (JSON list or whitespace separated)")
