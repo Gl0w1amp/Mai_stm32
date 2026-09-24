@@ -921,6 +921,39 @@ class MonitorTests(unittest.TestCase):
             summary.feed(r)
         self.assertEqual(summary.trace_seq_gaps, 1)
 
+    def test_summary_explains_a_sync_frame_that_did_not_fit(self):
+        # Seen on the bench (SIM image, 200 fps, a second holder's op=2): the
+        # frames held back for the sync point and the sync frame itself, whose
+        # records no longer fit after its CFG set, leave a frame_seq gap with
+        # no flag on the next frame. Only a gap without such a CFG set counts.
+        m = self.monitor
+
+        def report(kind, trace_seq, frame_seq, flags=0):
+            r = bytearray(64)
+            r[0:8] = bytes([0x31, 0x01, 0x02, kind, trace_seq & 0xFF, 0, 1, 0])
+            struct.pack_into("<I", r, 8, frame_seq)
+            if kind == 0x11:
+                r[50] = flags
+            return bytes(r)
+
+        seq = iter(range(1000))
+        summary = m.TraceSummary()
+        for fs in (100, 101):
+            summary.feed(report(0x10, next(seq), fs))
+            summary.feed(report(0x11, next(seq), fs))
+        for kind in range(0x20, 0x25):                  # CFG set of sync frame 107
+            summary.feed(report(kind, next(seq), 107))
+        for fs in (108, 109):                           # 102..107 not recorded
+            summary.feed(report(0x10, next(seq), fs))
+            summary.feed(report(0x11, next(seq), fs))
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps), (0, 0))
+        summary.feed(report(0x10, next(seq), 112))       # 110, 111 lost, unflagged
+        summary.feed(report(0x11, next(seq), 112))
+        self.assertEqual(summary.frame_gaps, 1)
+        summary.feed(report(0x10, next(seq), 120))       # a loss resumption says so
+        summary.feed(report(0x11, next(seq), 120, flags=0x20 | 0x10))
+        self.assertEqual(summary.frame_gaps, 1)
+
     def test_the_plain_view_reads_mode1_only(self):
         text = source("scripts/touch_hid_monitor.py").replace("\r\n", "\n")
         body = re.search(r"\ndef monitor\(args: argparse\.Namespace\) -> int:\n(.*?)\n(?=def |class )",

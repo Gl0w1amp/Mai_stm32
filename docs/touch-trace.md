@@ -242,8 +242,12 @@ that pass, so a CFG describes exactly the configuration that frame used.
 
 - **Sync point.** After a lease start, a resync or a config change, nothing is
   recorded until a CFG set and a checkpoint of the same frame fit (5 free ring
-  slots, staging free); that frame's records follow with SYNC. No frame is ever
-  recorded under an unrecorded configuration.
+  slots, staging free); that frame's records follow with SYNC. If they no
+  longer fit after the CFG set, that frame's own records are skipped: its
+  checkpoint covers it, and the next frame follows with no flag. A frame_seq
+  gap that contains the frame of a CFG set is therefore not a loss: it holds
+  the frames held back for the sync point and the sync frame itself. No frame
+  is ever recorded under an unrecorded configuration.
 - **Loss.** A frame that finds fewer than 2 free slots is dropped
   (`ring_drop_total`). Recording resumes at the first frame where 2 slots and
   the staging are free, with a checkpoint of that frame (RECORDS_LOST,

@@ -129,6 +129,7 @@ class TraceSummary:
         self.trace_seq_gaps = 0
         self.frame_seq = None
         self.frame_gaps = 0
+        self.cfg_frame_seq = None
         self.status = None
 
     def feed(self, report: bytes) -> None:
@@ -145,8 +146,17 @@ class TraceSummary:
             self.trace_seq_gaps += 1
         self.trace_seq = seq
         frame_seq = struct.unpack_from("<I", report, 8)[0]
+        if 0x20 <= kind <= 0x24:
+            self.cfg_frame_seq = frame_seq
         if kind == 0x11:
-            if self.frame_seq is not None and frame_seq != self.frame_seq + 1 and not report[50] & 0x60:
+            # Not a gap: RECORDS_LOST or SYNC on this frame, or a sync point
+            # in between whose own frame record did not fit the ring (its CFG
+            # set and checkpoint cover it, and the frame after it carries no
+            # flag: docs/touch-trace.md, "Recording rules").
+            explained = bool(report[50] & 0x60) or (
+                self.frame_seq is not None and self.cfg_frame_seq is not None
+                and self.frame_seq < self.cfg_frame_seq < frame_seq)
+            if self.frame_seq is not None and frame_seq != self.frame_seq + 1 and not explained:
                 self.frame_gaps += 1
             self.frame_seq = frame_seq
         elif kind == 0x28 and len(report) >= 60:
