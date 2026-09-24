@@ -1400,7 +1400,9 @@ static int case_overload(void)
 	printf("X overload_rearm_during_loss %d\n", overload_rearm_during_loss);
 	CHECK(invariants_ok());
 	CHECK(tt.frames_suppressed_total > 0u);
-	CHECK(overload_config_during_loss && overload_rearm_during_loss);
+	/* At the default rate a loss is pending at both moments; at a rate given
+	 * by hand the ring may keep up, and there is no loss to wait on. */
+	CHECK((overload_fps != 300u) || (overload_config_during_loss && overload_rearm_during_loss));
 	CHECK(replay_trace(&spans, &replayed, &matches) == 0);
 	CHECK((spans >= 10u) && (replayed >= 300u));
 	return 0;

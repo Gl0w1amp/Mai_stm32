@@ -262,8 +262,8 @@ less than half full, then the ring. Trace reports use slot 2 of the 5 ms window
 when anything is waiting and slot 3 when 3 or more are (after part 0 at 0 and
 part 1 at 1). At 33 frames per second the trace takes about 71 reports per
 second; every frame is recorded up to about 185 frames per second. Faster, the
-trace records what fits (44 % of the frames at 300 fps in the host model) and every
-recorded span stays replayable. A host that skips a poll after a slot-3 report
+trace records what fits (42 % of the frames at 300 fps in the host model, which
+also stalls the host for 40 ms) and every recorded span stays replayable. A host that skips a poll after a slot-3 report
 can delay the next mode-1 part by one pass; STATUS counts it.
 
 ## Timing
