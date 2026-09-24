@@ -677,6 +677,23 @@ class RecordTests(TraceCase):
         self.assertEqual(run.replay[4], 0)
 
 
+class SyncedPassTests(TraceCase):
+    """UsbTx passes placed by the USB SOF (usb_sof_sync.c): the pass clock
+    counts frames and the trace gets slots 2 to 4."""
+
+    def test_synced_passes_without_a_lease_are_byte_identical_to_the_base(self):
+        base = self.run_ok(0, "base")
+        synced = self.run_ok(18)
+        self.assertEqual(len(base.subs), len(synced.subs))
+        for i, (a, b) in enumerate(zip(base.subs, synced.subs)):
+            self.assertEqual(a, b, f"submit #{i} differs")
+
+    def test_passes_move_when_the_host_polls_inside_them(self):
+        run = self.run_ok(16)
+        self.assertEqual(run.counters["pass_moves"], 1)
+        self.assertGreater(run.counters["missed_total"], 500)
+
+
 class CaptureTests(unittest.TestCase):
     """UART4 accept stamp, take-lock latch and simulator stamp."""
 
@@ -977,7 +994,8 @@ TOOLCHAIN_DIRS = (
     r"gnu-tools-for-stm32.13.3.rel1.win32_1.0.0.202411081344\tools\bin",
 )
 CHANGED_SOURCES = ("app_freertos.c", "capsense_core.c", "capsense_uart.c", "capsense_sim.c",
-                   "input_snapshot.c", "serial_commands.c", "usb_reporter.c", "touch_trace.c")
+                   "input_snapshot.c", "serial_commands.c", "usb_reporter.c", "touch_trace.c",
+                   "usb_sof_sync.c")
 # Core/Inc comes from the tree under test; the rest is not touched by the trace.
 INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/Inc/Legacy",
             "Drivers/CMSIS/Device/ST/STM32G4xx/Include", "Drivers/CMSIS/Include",
@@ -996,9 +1014,12 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 # Cost of the trace against BASE_REV, summed over the objects it touches, with
 # the Release flags (docs/touch-trace.md "Cost"). The spec's gate (final_spec
 # section 1.2, P2 test 18) is 2.8 KB of flash and 1.2 KB of .bss. The .bss part
-# is met. The flash part is NOT: the module measures 3306 B here (image delta
-# 3304 B, GNU Tools for STM32 13.3.rel1). Amending the spec gate or trimming
-# the module is the owner's decision and has not been made. Until then:
+# is met. The flash part is NOT: the module measured 3306 B here (image delta
+# 3304 B, GNU Tools for STM32 13.3.rel1); with the SOF-placed UsbTx passes that
+# came after it (usb_sof_sync.c, 270 B, and the pass clock in usb_reporter.c and
+# app_freertos.c) the objects measure 3884 B. Amending the spec gate or
+# trimming the module is the owner's decision and has not been made. Until
+# then:
 # - the spec's flash gate stays below as an expected failure, so every run
 #   reports it, and trimming below it turns into an unexpected success that
 #   fails the run until this is updated;
@@ -1007,7 +1028,7 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 #   no budget.
 SPEC_FLASH_GATE = 2800
 SPEC_BSS_GATE = 1200
-FLASH_MEASURED = 3306
+FLASH_MEASURED = 3884
 FLASH_PIN = FLASH_MEASURED + 34
 
 

@@ -26,6 +26,7 @@
 /* USER CODE BEGIN Includes */
 #include "usbd_composite.h"
 #include "usb_reporter.h"
+#include "usb_sof_sync.h"
 #if (STM32F1_DEVICE) /** for STM32F1 or similar */
 #include "usb.h"
 #else
@@ -143,6 +144,9 @@ static void PCD_SOFCallback(PCD_HandleTypeDef *hpcd)
 void HAL_PCD_SOFCallback(PCD_HandleTypeDef *hpcd)
 #endif /* USE_HAL_PCD_REGISTER_CALLBACKS */
 {
+#if USB_SOF_SYNC_ENABLE
+  usb_sof_sync_on_sof_isr();
+#endif
   USBD_LL_SOF((USBD_HandleTypeDef *)hpcd->pData);
 }
 

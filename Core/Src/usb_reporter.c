@@ -56,14 +56,26 @@
 #define USB_TOUCH_REPORT_FLAG_TOUCH_BITS_VALID 0x04u
 /* Touch trace reports (mode 2) take only slots of the 5 ms mode-1 window
  * that mode 1 leaves idle: part 0 goes at elapsed 0, part 1 normally at 1.
- * Slot 2 serves any backlog; slot 3 only a backlog this deep (sync points,
- * checkpoints, PSoC rates above ~100 fps), since a report armed there and one
- * skipped host poll can delay the next part 0 by a pass. Building with
- * LAST_SLOT_MS 2 gives up slot 3 (~90 fps of trace at most). */
+ * On the millisecond pass clock, slot 2 serves any backlog and slot 3 only a
+ * backlog this deep (sync points, checkpoints, PSoC rates above ~100 fps):
+ * the pass drifts across the host's polls, and a report armed at 3 and
+ * collected a pass late delays the next part 0. Building with LAST_SLOT_MS 2
+ * gives up slot 3 (~90 fps of trace at most). With SOF-placed passes every
+ * report is collected before the next pass, so slots 2, 3 and 4 all serve any
+ * backlog (600 reports/s); only a poll the host itself skips right after slot
+ * 4 still delays part 0, by one frame. */
 #ifndef USB_TOUCH_TRACE_LAST_SLOT_MS
 #define USB_TOUCH_TRACE_LAST_SLOT_MS 3u
 #endif
 #define USB_TOUCH_TRACE_SLOT3_MIN_BACKLOG 3u
+#define USB_TOUCH_TRACE_SYNCED_LAST_SLOT 4u
+/* SOF-placed passes: every this many, the share of MI_05 / MI_01 reports that
+ * a pass found still waiting from the previous one is judged; above a quarter
+ * (with enough reports to judge), the passes sit where the host polls and move
+ * on (usb_sof_sync_next_position). A well-placed pass misses only the polls
+ * the host skips. */
+#define USB_REPORTER_PASS_WINDOW 1024u
+#define USB_REPORTER_PASS_MIN_CHECKED 64u
 
 typedef struct {
 	uint16_t len;
@@ -109,10 +121,34 @@ typedef struct {
 	uint8_t frame_pending;
 	uint8_t part_index;
 	uint32_t last_frame_start_tick;
+	uint32_t last_frame_start_slot;
 	uint32_t pending_frame_start_tick;
 	uint16_t dropped_frames;
 	uint8_t report_buffer[USB_TOUCH_REPORT_SIZE];
 } usb_reporter_touch_endpoint_t;
+
+/* The UsbTx pass clock. The mode-1 window and the trace slots count it: USB
+ * frames while the passes are SOF-placed (usb_sof_sync.c), HAL milliseconds
+ * otherwise, as before (without usb_reporter_pass_begin it equals the HAL
+ * tick). Each pass adds the frames, or milliseconds, since the previous one.
+ * The rest checks that what a SOF-placed pass submitted to MI_05 and MI_01 was
+ * collected before the next pass. UsbTx task only. */
+typedef struct {
+	uint32_t slot;
+	uint32_t frame;			/* SOF count of the last pass, if synced */
+	uint32_t tick;			/* HAL tick of the last pass */
+	uint32_t next_frame;
+	uint8_t synced;			/* the last (current, in service) pass */
+	uint8_t next_synced;
+	uint8_t given;			/* pass_begin ran for the coming pass */
+	uint8_t position;
+	uint8_t touch_submitted;	/* in the last pass */
+	uint8_t custom_submitted;
+	uint16_t window_passes;
+	uint16_t window_checked;
+	uint16_t window_missed;
+	uint16_t missed_total;
+} usb_reporter_pass_t;
 
 /* Software gate of one HID IN endpoint. The UsbTx task lowers `ready` right
  * before a submit; the DataIn completion ISR raises it again. `armed` and
@@ -141,6 +177,7 @@ static uint8_t cdc_live_latest_pending = 0u;
 static usb_reporter_custom_endpoint_t custom_ep = {0};
 static usb_reporter_vendor_endpoint_t vendor_ep = {0};
 static usb_reporter_touch_endpoint_t touch_ep = {0};
+static usb_reporter_pass_t pass = {0};
 static uint8_t last_keyboard_report[USB_REPORTER_KEYBOARD_REPORT_SIZE] = {0};
 static uint8_t last_keyboard_report_valid = 0u;
 static volatile uint8_t cdc_in_ready = 1u;
@@ -654,6 +691,7 @@ static void usb_reporter_custom_service_endpoint(void)
 	status = mai2_hid_custom_send_report(custom_ep.data, custom_ep.len);
 	if (status == (uint8_t)USBD_OK) {
 		memset(&custom_ep, 0, sizeof(custom_ep));
+		pass.custom_submitted = 1u;
 	} else {
 		/* No transfer was accepted, so cancel the pre-armed gate. */
 		usb_in_gate_set_idle(&custom_hid_gate);
@@ -926,6 +964,7 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 #if TOUCH_TRACE_ENABLE
 		touch_inflight_is_trace = 0u;
 #endif
+		pass.touch_submitted = 1u;
 		part_latency_ms = HAL_GetTick() - touch_ep.pending_frame_start_tick;
 		touch_hid_stats.part_send_ok_count++;
 		touch_hid_stats.last_part_latency_ms = part_latency_ms;
@@ -955,11 +994,16 @@ static uint8_t usb_reporter_touch_try_send_part(void)
 }
 
 #if TOUCH_TRACE_ENABLE
-/* Called only in a pass that sent no mode-1 part, inside the 5 ms window. */
-static uint8_t usb_reporter_touch_trace_slot_open(uint32_t now)
+/* Called only in a pass that sent no mode-1 part, inside the 5 ms window;
+ * elapsed is on the pass clock. */
+static uint8_t usb_reporter_touch_trace_slot_open(uint32_t elapsed, uint32_t now)
 {
-	uint32_t elapsed = now - touch_ep.last_frame_start_tick;
-
+	if (pass.synced != 0u) {
+		if ((elapsed < 2u) || (elapsed > USB_TOUCH_TRACE_SYNCED_LAST_SLOT)) {
+			return 0u;
+		}
+		return (uint8_t)(touch_trace_backlog(now) != 0u);
+	}
 	if (elapsed == 2u) {
 		return (uint8_t)(touch_trace_backlog(now) != 0u);
 	}
@@ -993,6 +1037,7 @@ static void usb_reporter_touch_trace_submit(uint8_t game_path)
 	touch_inflight_is_trace = 1u;
 	status = mai2_hid_touch_send_report(report, TOUCH_TRACE_REPORT_SIZE);
 	if (status == (uint8_t)USBD_OK) {
+		pass.touch_submitted = 1u;
 		touch_trace_report_sent();
 		return;
 	}
@@ -1004,6 +1049,7 @@ static void usb_reporter_touch_trace_submit(uint8_t game_path)
 static void usb_reporter_touch_service(void)
 {
 	uint32_t now = HAL_GetTick();
+	uint32_t elapsed = pass.slot - touch_ep.last_frame_start_slot;
 #if TOUCH_TRACE_ENABLE
 	uint8_t mode1_sent = 0u;
 	/* As the pass began: the abort below clears the flag, and the part it lets
@@ -1064,11 +1110,10 @@ static void usb_reporter_touch_service(void)
 		}
 	}
 
-	if ((uint32_t)(now - touch_ep.last_frame_start_tick) <
-			USB_TOUCH_REPORT_INTERVAL_MS) {
+	if (elapsed < USB_TOUCH_REPORT_INTERVAL_MS) {
 #if TOUCH_TRACE_ENABLE
 		if (mode1_sent == 0u) {
-			touch_trace_slot_ok = usb_reporter_touch_trace_slot_open(now);
+			touch_trace_slot_ok = usb_reporter_touch_trace_slot_open(elapsed, now);
 		}
 #endif
 		return;
@@ -1086,6 +1131,7 @@ static void usb_reporter_touch_service(void)
 	}
 	touch_hid_stats.frame_start_count++;
 	touch_ep.last_frame_start_tick = now;
+	touch_ep.last_frame_start_slot = pass.slot;
 	touch_ep.pending_frame_start_tick = now;
 	touch_ep.part_index = 0u;
 	touch_ep.frame_pending = 1u;
@@ -1128,6 +1174,7 @@ void usb_reporter_reset(void)
 	memset(&custom_ep, 0, sizeof(custom_ep));
 	memset(&vendor_ep, 0, sizeof(vendor_ep));
 	memset(&touch_ep, 0, sizeof(touch_ep));
+	memset(&pass, 0, sizeof(pass));
 	memset(last_keyboard_report, 0, sizeof(last_keyboard_report));
 	last_keyboard_report_valid = 0u;
 	cdc_in_ready = 1u;
@@ -1161,12 +1208,70 @@ void usb_reporter_reset(void)
 	}
 }
 
+uint8_t usb_reporter_pass_begin(uint8_t synced, uint32_t frame,
+		uint8_t position)
+{
+	uint8_t move = 0u;
+
+	pass.next_synced = synced;
+	pass.next_frame = frame;
+	pass.position = position;
+	pass.given = 1u;
+	if ((synced == 0u) || (pass.synced == 0u) || (frame != (pass.frame + 1u))) {
+		return 0u;
+	}
+	/* Consecutive SOF-placed passes: what the last one submitted should have
+	 * been collected in between. */
+	if (pass.touch_submitted != 0u) {
+		pass.window_checked++;
+		if (touch_hid_gate.ready == 0u) {
+			pass.window_missed++;
+			pass.missed_total++;
+		}
+	}
+	if (pass.custom_submitted != 0u) {
+		pass.window_checked++;
+		if (custom_hid_gate.ready == 0u) {
+			pass.window_missed++;
+			pass.missed_total++;
+		}
+	}
+	pass.window_passes++;
+	if (pass.window_passes >= USB_REPORTER_PASS_WINDOW) {
+		move = (uint8_t)((pass.window_checked >= USB_REPORTER_PASS_MIN_CHECKED) &&
+				((uint32_t)pass.window_missed * 4u > pass.window_checked));
+		pass.window_passes = 0u;
+		pass.window_checked = 0u;
+		pass.window_missed = 0u;
+	}
+	return move;
+}
+
+/* Advance the pass clock (see usb_reporter_pass_t). */
+static void usb_reporter_pass_clock(uint32_t now)
+{
+	uint8_t synced = (uint8_t)((pass.given != 0u) && (pass.next_synced != 0u));
+
+	if ((synced != 0u) && (pass.synced != 0u)) {
+		pass.slot += pass.next_frame - pass.frame;
+	} else {
+		pass.slot += now - pass.tick;
+	}
+	pass.synced = synced;
+	pass.frame = pass.next_frame;
+	pass.tick = now;
+	pass.given = 0u;
+	pass.touch_submitted = 0u;
+	pass.custom_submitted = 0u;
+}
+
 void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 		uint8_t heartbeat_active, uint8_t cdc_heartbeat_active,
 		uint8_t touch_scan_enabled, uint8_t benchmark_quiet)
 {
 	uint8_t bus_reset;
 
+	usb_reporter_pass_clock(HAL_GetTick());
 	/* Only for its expiry latch: see usb_reporter_cdc_reader_active(). */
 	(void)usb_reporter_cdc_reader_active();
 

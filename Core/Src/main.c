@@ -33,6 +33,7 @@
 #include "flash.h"
 #include "usbd_desc.h"
 #include "reset_guard.h"
+#include "usb_sof_sync.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -233,7 +234,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-
+#if USB_SOF_SYNC_ENABLE
+  if (htim->Instance == TIM7)
+  {
+    usb_sof_sync_on_timer_isr();
+  }
+#endif
   /* USER CODE END Callback 1 */
 }
 

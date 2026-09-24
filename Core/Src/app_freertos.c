@@ -50,6 +50,7 @@
 #include "debug_mode.h"
 #include "app_state.h"
 #include "reset_guard.h"
+#include "usb_sof_sync.h"
 #include "touch_trace.h"
 /* USER CODE END Includes */
 
@@ -206,7 +207,9 @@ void MX_FREERTOS_Init(void) {
   }
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+#if USB_SOF_SYNC_ENABLE
+  usb_sof_sync_start(UsbTxTaskHandle);
+#endif
   /* USER CODE END RTOS_THREADS */
 
 }
@@ -368,6 +371,15 @@ void UsbTx_Task(void const * argument)
 	(void) argument;
 
 	for(;;){
+#if USB_SOF_SYNC_ENABLE
+		uint32_t frame = 0u;
+		uint8_t synced = usb_sof_sync_wait(&frame);
+
+		if (usb_reporter_pass_begin(synced, frame,
+				usb_sof_sync_position()) != 0u) {
+			usb_sof_sync_next_position();
+		}
+#endif
 		reset_guard_checkin(RESET_GUARD_TASK_USBTX);
 		usb_reporter_service(debug_flag, debug_stream_mode,
 				heart_beat_active(), heart_beat_cdc_active(),
@@ -375,7 +387,9 @@ void UsbTx_Task(void const * argument)
 		/* Supervisor lives in the highest-priority task so a busy lower task
 		 * cannot delay a feed that every task has already earned. */
 		reset_guard_supervise(HAL_GetTick());
+#if !USB_SOF_SYNC_ENABLE
 		osDelay(1);
+#endif
 	}
   /* USER CODE END UsbTx_Task */
 }

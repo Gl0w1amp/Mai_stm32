@@ -192,6 +192,7 @@ jobs:
                 ../Core/Src/tim.c \
                 ../Core/Src/usart.c \
                 ../Core/Src/usb_reporter.c \
+                ../Core/Src/usb_sof_sync.c \
                 ../Core/Src/usb.c \
                 ../Core/ThreadSafe/newlib_lock_glue.c
                 

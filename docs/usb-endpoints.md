@@ -63,19 +63,19 @@ Scan frames after `{STAT}`, or `AUTO_SCAN` frames for a host that sends
 `AUTO_SCAN`: the Rust IO DLL sends it there and never opens the COM port, while
 a game may hold that port open.
 
-The Touch HID endpoint (`0x86`) carries a mode-1 frame every 5 ms: part 0 when
-the window opens, part 1 in the next pass, 400 reports per second. While a host
-holds a touch trace lease (`0x2D`), trace reports (mode 2) take the idle slots
-of that window: 2 ms after the frame start whenever one is waiting, 3 ms after
-it when three or more are, submitted after every other IN transfer of the pass.
-At the PSoC's 33 frames per second that is about 71 more reports per second
-(about 12 in slow scan); above about 185 frames per second the two slots no
-longer hold every frame. A host that polls the endpoint every millisecond sees
-the mode-1 reports at the same moments as without the lease. One that skips a
-poll after a 3 ms report can delay the next part 0 by a pass; the trace's
-STATUS report counts that (`mode1_deferred_total`). Without a lease the
-endpoint sends mode 1 only, as before. Readers must dispatch on the report's
-mode byte (see [Touch HID Protocol](touch-hid-protocol.md)).
+The Touch HID endpoint (`0x86`) carries a mode-1 frame every 5 frames: part 0
+when the window opens, part 1 in the next pass, 400 reports per second. While a
+host holds a touch trace lease (`0x2D`), trace reports (mode 2) take the idle
+slots of that window, submitted after every other IN transfer of the pass: with
+SOF-placed passes (see [Pass Timing](#pass-timing)) slots 2, 3 and 4 whenever
+one is waiting, 600 reports per second; with 1 ms passes slot 2, and slot 3
+when three or more are waiting. A host that
+polls the endpoint every frame sees the mode-1 reports at the same moments as
+without the lease. One that skips the poll right after a slot-4 report delays
+the next part 0 by a frame; the trace's STATUS report counts that
+(`mode1_deferred_total`). Without a lease the endpoint sends mode 1 only, as
+before. Readers must dispatch on the report's mode byte (see
+[Touch HID Protocol](touch-hid-protocol.md)).
 
 `RESET` (`0x10`), `SET_CONTROLLER_ROLE` (`0x1B`), `JUMP_TO_DFU` (`0x21`) and
 `JUMP_TO_BOOTLOADER` (`0x25`) reset once their ack has left on its transport (IN
@@ -209,6 +209,42 @@ well, but its `HAL_DeInit()` before the jump resets APB1, CRS included. Up to
 `v1.6.2-beta.3` the application therefore ran USB on HSI48 without CRS trimming
 on every boot. Whether that caused any of the reported touch dropouts is not
 known.
+
+## Pass Timing
+
+UsbTx_Task submits every IN transfer (keyboard, MI_01, vendor, CDC, MI_05) in
+one pass. The host polls each interrupt endpoint once per 1 ms frame, and an
+endpoint holds one report at a time: to be ready at every poll, a pass must
+submit after one poll and be done before the next.
+
+The CRS keeps USB (HSI48) on the host's frames, but the CPU and the RTOS tick
+run from HSI16 through the PLL, which nothing trims: 600 to 960 ppm off the host
+on the bench board. A pass on the 1 ms tick therefore slid across the host's
+polls once every ~1.3 s. While it sat right after a poll, for 60 to 265 ms each
+time, whatever it submitted waited a whole frame, the next pass found the
+endpoint still busy, and MI_01 and MI_05 lost every other slot (mode-1 part 1
+at 2 ms instead of 1).
+
+The pass now follows the host's frames (`Core/Src/usb_sof_sync.c`). Each SOF
+interrupt restarts TIM7 as a one-shot, and its update wakes UsbTx_Task 800 us
+into the frame. Hosts poll interrupt endpoints early in the frame, so what a
+pass submits is collected at the next frame's poll, before the next pass. The
+pass clock that times the mode-1 window and the trace slots counts SOFs. Every
+endpoint sends the same bytes as before.
+
+- A pass also checks that what the previous pass submitted to MI_05 and MI_01
+  was collected. If more than a quarter of those checks miss over 1024 passes
+  (a host that polls where the pass sits), the pass moves to the next position:
+  800, 133, then 467 us after SOF. A well-placed pass misses only the polls the
+  host skips.
+- Without SOF (suspended, detached, before enumeration) the pass runs on a
+  2-tick timeout instead.
+- The trace STATUS report shows whether a pass was SOF-placed, its position and
+  the missed collections.
+- `USB_SOF_SYNC_ENABLE=0` builds the old 1 ms pass.
+
+TIM7 is otherwise unused: `MX_TIM7_Init()` still configures it, and
+`usb_sof_sync_start()` reprograms it before the scheduler starts.
 
 ## Layout Guard
 

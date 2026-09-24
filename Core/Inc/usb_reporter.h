@@ -62,6 +62,14 @@ typedef struct {
 
 uint8_t usb_reporter_init(void);
 void usb_reporter_reset(void);
+/* UsbTx_Task, right before usb_reporter_service(): how the coming pass was
+ * placed (usb_sof_sync.h): synced = a SOF placed it, frame = that SOF's count,
+ * position = usb_sof_sync_position(). Without this call the pass clock is the
+ * HAL tick. Returns 1 when the passes should move to the next position: over
+ * the last 1024 SOF-placed passes, more than a quarter of the MI_05 / MI_01
+ * reports one pass submitted were still waiting at the next. */
+uint8_t usb_reporter_pass_begin(uint8_t synced, uint32_t frame,
+		uint8_t position);
 /* heartbeat_active: a heartbeat from any transport (keyboard mapping).
  * cdc_heartbeat_active: a heartbeat that came in on the COM port (the binary
  * CDC live stream). */

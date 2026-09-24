@@ -57,7 +57,8 @@ INCLUDE_DIRS = (
 )
 # Plain <stdint.h> headers the interfaces include; main.h and usb.h come from
 # tests/native/usb_stack/ instead.
-CORE_HEADERS = ("usb_reporter.h", "serial_protocol.h", "serial_commands.h", "byte_pack.h")
+CORE_HEADERS = ("usb_reporter.h", "serial_protocol.h", "serial_commands.h", "byte_pack.h",
+                "usb_sof_sync.h")
 
 PMA_BYTES = 1024          # RM0440: 1 KiB USB packet memory on the G431
 EP_TYPES = {0: "control", 1: "isochronous", 2: "bulk", 3: "interrupt"}

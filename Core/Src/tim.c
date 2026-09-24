@@ -164,7 +164,8 @@ void MX_TIM7_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM7_Init 2 */
-
+  /* usb_sof_sync_start() reprograms TIM7 as a 1 us one-shot that each USB SOF
+   * restarts (usb_sof_sync.c); the settings above are not used. */
   /* USER CODE END TIM7_Init 2 */
 
 }

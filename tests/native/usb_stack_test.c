@@ -189,6 +189,7 @@ void usb_reporter_notify_vendor_hid_in_complete(void) {}
 void usb_reporter_notify_keyboard_hid_in_complete(void) {}
 void usb_reporter_notify_touch_hid_in_complete(void) {}
 void usb_reporter_notify_bus_reset_from_isr(void) {}
+void usb_sof_sync_on_sof_isr(void) {}
 uint8_t usb_reporter_custom_hid_enqueue(const uint8_t *report, uint16_t len) { (void)report; (void)len; return 0u; }
 uint8_t UsbTxGuard_Take(uint32_t timeout_ms) { (void)timeout_ms; return 1u; }
 void UsbTxGuard_Give(void) {}

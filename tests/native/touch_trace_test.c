@@ -330,6 +330,16 @@ static uint32_t fixture_touch_elapsed(void)
 static uint8_t arg_heartbeat, arg_cdc_heartbeat, arg_bench_quiet;
 
 /* Host model. */
+#ifdef TT_HAVE_TRACE
+/* SOF-placed passes (usb_sof_sync.c): usbtx_pass tells usb_reporter each pass
+ * was placed by the SOF of frame `tick`, as UsbTx_Task does. late_host: the
+ * host polls inside the pass, so a report is collected only after the next
+ * pass looked, until the passes move (usb_reporter_pass_begin asks). */
+static int synced_passes;
+static int late_host;
+static uint8_t pass_position;
+static uint32_t pass_moves;
+#endif
 static uint32_t touch_stall_until;		/* host does not collect MI_05 before this tick */
 static int skip_poll_after_slot3;		/* a trace report armed at elapsed 3 is collected a pass late */
 static uint32_t late_touch_pass;		/* ...at this pass */
@@ -513,6 +523,11 @@ static void host_poll(void)
 		if ((ep[e].busy == 0) || (ep[e].submit_pass >= pass_no)) {
 			continue;
 		}
+#ifdef TT_HAVE_TRACE
+		if ((late_host != 0) && ((ep[e].submit_pass + 1u) >= pass_no)) {
+			continue;
+		}
+#endif
 		if (e == EP_TOUCH) {
 			if (tick < touch_stall_until) {
 				continue;
@@ -528,6 +543,13 @@ static void host_poll(void)
 
 static void usbtx_pass(void)
 {
+#ifdef TT_HAVE_TRACE
+	if ((synced_passes != 0) && (usb_reporter_pass_begin(1u, tick, pass_position) != 0u)) {
+		pass_moves++;
+		pass_position = (uint8_t)((pass_position + 1u) % 3u);
+		late_host = 0;
+	}
+#endif
 	usb_reporter_service(debug_flag, debug_stream_mode, arg_heartbeat,
 			arg_cdc_heartbeat, touch_scan_flag, arg_bench_quiet);
 	/* A trace report armed at elapsed 3, one skipped host poll and the
@@ -565,6 +587,12 @@ static void world_reset(uint32_t t0)
 	capsense_reset_runtime_state();
 	psoc_period = 30u;
 	psoc_phase = 0u;
+#ifdef TT_HAVE_TRACE
+	synced_passes = 0;
+	late_host = 0;
+	pass_position = 0u;
+	pass_moves = 0u;
+#endif
 	touched_phys = 0u;
 	fixture_frames = 0u;
 	debug_flag = 0u;
@@ -1722,6 +1750,53 @@ static int case_lease_expiry_stops_the_stream(void)
 	CHECK(invariants_ok());
 	return 0;
 }
+
+/* ---- SOF-placed passes --------------------------------------------------- */
+
+/* The host polls inside the SOF-placed pass: every report waits a pass, and
+ * after 1024 passes the passes move to the next position, once. */
+static int case_pass_moves(void)
+{
+	const uint32_t t0 = 120000u;
+
+	world_reset(t0);
+	synced_passes = 1;
+	late_host = 1;
+	psoc_period = 5u;
+	for (uint32_t i = 0u; i < 3000u; i++) {
+		run_pass(NULL, t0);
+	}
+	print_counters();
+	printf("X pass_moves %u\n", (unsigned)pass_moves);
+	printf("X missed_total %u\n", (unsigned)pass.missed_total);
+	CHECK(pass_moves == 1u);
+	CHECK(pass_position == 1u);
+	CHECK(late_host == 0);
+	CHECK(pass.missed_total > 500u);
+	CHECK(invariants_ok());
+	return 0;
+}
+
+/* The session of case 0 on SOF-placed passes, no lease: the pass clock
+ * counts frames, and one frame per millisecond gives every endpoint the
+ * bytes and passes of case 0. */
+static int case_session_synced_no_lease(void)
+{
+	const uint32_t t0 = 100000u;
+
+	lease_holder = 0;
+	world_reset(t0);
+	synced_passes = 1;
+	for (uint32_t i = 0u; i < 10000u; i++) {
+		run_pass(script_session, t0);
+	}
+	psoc_period = 0u;
+	for (uint32_t i = 0u; i < 50u; i++) {
+		run_pass(NULL, t0);
+	}
+	print_counters();
+	return 0;
+}
 #endif
 
 int main(int argc, char **argv)
@@ -1751,6 +1826,8 @@ int main(int argc, char **argv)
 	case 12: return case_checkpoint_remap();
 	case 13: return case_sim_flags();
 	case 14: return case_lease_expiry_stops_the_stream();
+	case 16: return case_pass_moves();
+	case 18: return case_session_synced_no_lease();
 #endif
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
