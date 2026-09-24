@@ -1,0 +1,386 @@
+"""Native replay of the real touch decision (Core/Src/capsense_core.c).
+
+tools/touch_trace/replay.py splices the firmware module into
+tests/native/capsense_replay.c; these tests pin the pieces the offline tool's
+bit-exactness rests on:
+- golden A/D (hold machine) and B/C/E (stateless) sequences worked out by
+  hand from the algorithm and the current constants;
+- the float baseline update against an exact rational reference, and why its
+  evaluation order cannot change a result (the truncation absorbs it);
+- the 288-byte checkpoint: loading it reproduces the state exactly, including
+  a sheet change that moves an active hold onto another channel's freeze;
+- the exact-name guard for what-if defines and the guarded FMA rewrite.
+FW_TEST_REV selects the firmware revision like the other native tests.
+"""
+from fractions import Fraction
+import os
+import random
+import re
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from native_harness import NativeBuilder, source  # noqa: E402
+from touch_trace import replay, zones  # noqa: E402
+from touch_trace import trace_io as tio  # noqa: E402
+
+IDENTITY_SHEET = tuple(range(34))
+THR = (2000,) * 34
+GOLDEN_CONSTANTS = {
+    "CAPSENSE_BASELINE_VARIANCE_B": 600, "CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES": 1,
+    "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES": 2, "CAPSENSE_LONG_HOLD_RELEASE_CONFIRM_SAMPLES": 7,
+    "CAPSENSE_LONG_HOLD_PROTECT_DURATION": 40, "CAPSENSE_POST_RELEASE_INHIBIT_FRAMES": 2,
+    "CAPSENSE_SHORT_RELEASE_NUMERATOR": 1, "CAPSENSE_SHORT_RELEASE_DENOMINATOR": 2,
+    "CAPSENSE_DYNAMIC_FOLLOW_CAP_NUMERATOR": 7, "CAPSENSE_DYNAMIC_FOLLOW_CAP_DENOMINATOR": 8,
+    "CAPSENSE_DYNAMIC_FOLLOW_FALL_NUMERATOR": 1, "CAPSENSE_DYNAMIC_FOLLOW_FALL_DENOMINATOR": 4,
+    "CAPSENSE_BASELINE_COOLDOWN_FRAMES": 8,
+}
+
+
+def algo_source():
+    """The firmware under test: FW_TEST_REV or the working tree."""
+    return replay.AlgoSource(core=source(replay.CORE_PATH), header=source(replay.HEADER_PATH),
+                             label=os.environ.get("FW_TEST_REV") or "working tree")
+
+
+def f32(value):
+    """Exact float32 value of a Python number, as a Fraction (round to nearest even)."""
+    fr = Fraction(value)
+    if fr == 0:
+        return fr
+    sign, a = (-1, -fr) if fr < 0 else (1, fr)
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    if a < Fraction(2) ** e:
+        e -= 1
+    if a >= Fraction(2) ** (e + 1):
+        e += 1
+    scale = Fraction(2) ** (23 - e)
+    m = a * scale
+    n = m.numerator // m.denominator
+    rest = m - n
+    if rest > Fraction(1, 2) or (rest == Fraction(1, 2) and n % 2):
+        n += 1
+    return sign * n / scale
+
+
+F08, F02 = f32(0.8), f32(0.2)
+
+
+def fused_reference(b, raw):
+    """What the target computes: vmul raw*0.2f (rounded), vfma + b*0.8f with
+    one rounding, vcvt.u32 (truncation)."""
+    value = f32(Fraction(b) * F08 + f32(Fraction(raw) * F02))
+    return value.numerator // value.denominator
+
+
+def unfused_float(b, raw):
+    return f32(f32(Fraction(b) * F08) + f32(Fraction(raw) * F02))
+
+
+def make_state(baseline=(0,) * 34, freeze=(0,) * 34, holds=(), bits=0, epochs=(0, 0, 0)):
+    p = bytearray(tio.CKPT_SIZE)
+    struct.pack_into("<34H", p, tio.CKPT_BASELINE, *baseline)
+    struct.pack_into("<34H", p, tio.CKPT_FREEZE, *freeze)
+    for h, (state, enter, release, rearm, cooldown, duration, peak) in enumerate(holds):
+        off = tio.CKPT_HOLDS + 9 * h
+        p[off:off + 5] = bytes([state, enter, release, rearm, cooldown])
+        struct.pack_into("<HH", p, off + 5, duration, peak)
+    p[tio.CKPT_BITS:tio.CKPT_BITS + 5] = tio.bits_bytes(bits)
+    p[tio.CKPT_EPOCHS:tio.CKPT_EPOCHS + 3] = bytes(epochs)
+    return bytes(p)
+
+
+class ReplayCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.native = NativeBuilder(prefix="mai-capsense-replay-")
+        cls.addClassCleanup(cls.native.cleanup)
+        cls.algo = algo_source()
+        cls.engine = replay.Engine(cls.algo, native=cls.native)
+
+    def run_frames(self, frames, engine=None, start=b"", dump=False):
+        """Reset, identity sheet, default thresholds, then frames: list of raw
+        lists. Returns bits per frame (and states when dump)."""
+        ops = bytearray(replay.op_config(THR, IDENTITY_SHEET) + replay.OP_RESET + start)
+        for raw in frames:
+            ops += replay.op_frame(raw) + (replay.OP_DUMP if dump else b"")
+        out = (engine or self.engine).run(ops)
+        step = 5 + (288 if dump else 0)
+        bits = [int.from_bytes(out[i * step:i * step + 5], "little") for i in range(len(frames))]
+        states = [out[i * step + 5:(i + 1) * step] for i in range(len(frames))] if dump else None
+        return (bits, states) if dump else bits
+
+
+class GoldenTests(ReplayCase):
+    def setUp(self):
+        wrong = {k: (v, self.engine.constants.get(k)) for k, v in GOLDEN_CONSTANTS.items()
+                 if self.engine.constants.get(k) != v}
+        if wrong:
+            self.fail(f"golden sequences assume other constants: {wrong}; re-derive them")
+
+    @staticmethod
+    def frame(**raw_by_logical):
+        raw = [40000] * 34
+        for name, value in raw_by_logical.items():
+            raw[zones.INDEX[name]] = value
+        return raw
+
+    def test_standard_block_b_zone(self):
+        """B2 (stateless): the baseline follows only when raw < baseline + 600,
+        and touch = raw - new baseline > threshold."""
+        frames = [self.frame(), self.frame(B2=42001), self.frame(B2=42000), self.frame(B2=40500),
+                  self.frame(B2=42101), self.frame(B2=40000)]
+        bits, states = self.run_frames(frames, dump=True)
+        b2 = [bool(b >> zones.INDEX["B2"] & 1) for b in bits]
+        self.assertEqual(b2, [False, True, False, False, True, False])
+        baselines = [tio.u16(s, tio.CKPT_BASELINE + 2 * 9) for s in states]
+        self.assertEqual(baselines, [40000, 40000, 40000, 40100, 40100, 40080])
+        self.assertEqual({b & ~(1 << zones.INDEX["B2"]) for b in bits}, {0})
+
+    def test_hold_block_a_zone(self):
+        """A1 (hold machine): enter on one sample, two release frames, a
+        two-frame rearm inhibit, then a hold longer than 40 frames needs seven
+        release frames."""
+        frames = [self.frame(), self.frame(A1=43000), self.frame(A1=43000), self.frame(A1=42000),
+                  self.frame(A1=42000), self.frame(A1=45000), self.frame(A1=45000),
+                  self.frame(A1=45000)]
+        frames += [self.frame(A1=45000)] * 45 + [self.frame(A1=40000)] * 8
+        bits, states = self.run_frames(frames, dump=True)
+        a1 = [b & 1 for b in bits]
+        self.assertEqual(a1[:8], [0, 1, 1, 1, 0, 0, 0, 1])
+        self.assertEqual(a1[8:53], [1] * 45)
+        self.assertEqual(a1[53:], [1, 1, 1, 1, 1, 1, 0, 0])
+        hold = lambda s: replay.unpack_state(s)["holds"][0]
+        self.assertEqual(hold(states[1])["peak_envelope"], 2625)     # 7/8 of 3000
+        self.assertEqual(hold(states[3])["peak_envelope"], 2406)     # falls by ceil(875/4)
+        self.assertEqual(hold(states[4])["rearm_confirm"], 2)
+        self.assertEqual(hold(states[5])["baseline_cooldown"], 7)
+        self.assertEqual(replay.unpack_state(states[7])["freeze"][0], 40000)
+
+    def test_hold_block_d_zone_uses_second_bank(self):
+        frames = [self.frame(), self.frame(D3=43000), self.frame(D3=43000)]
+        bits, states = self.run_frames(frames, dump=True)
+        self.assertEqual([b >> zones.INDEX["D3"] & 1 for b in bits], [0, 1, 1])
+        self.assertEqual(replay.unpack_state(states[2])["holds"][10]["state"], 1)
+
+
+class FloatTests(ReplayCase):
+    def test_baseline_update_equals_exact_reference(self):
+        """Load random baselines, feed random raws within the update window,
+        and compare every B/C/E channel with the exact rational evaluation of
+        the target's fused multiply-add."""
+        rng = random.Random(1)
+        standard = [ch for ch in range(34) if not zones.is_hold(ch)]
+        limit = {ch: self.engine.constants[name] for start, count, name in zones.STANDARD_BLOCKS
+                 for ch in range(start, start + count)}
+        ops = bytearray(replay.op_config(THR, IDENTITY_SHEET))
+        cases = []
+        for _ in range(300):
+            base = [rng.randrange(1, 65536) for _ in range(34)]
+            raw = list(base)
+            for ch in standard:
+                # every fifth pair lands where (4b + raw) is a multiple of 5,
+                # the only place a rounding could reach an integer boundary
+                raw[ch] = rng.randrange(max(0, base[ch] - 3000), min(65535, base[ch] + limit[ch] - 1) + 1)
+                if rng.random() < 0.2:
+                    raw[ch] -= (4 * base[ch] + raw[ch]) % 5
+                    raw[ch] = max(0, raw[ch])
+            ops += replay.op_ckpt(make_state(baseline=base, freeze=base)) + replay.op_frame(raw)
+            ops += replay.OP_DUMP
+            cases.append((base, raw))
+        out = self.engine.run(ops)
+        checked = 0
+        for i, (base, raw) in enumerate(cases):
+            state = out[i * 293 + 5:(i + 1) * 293]
+            for ch in standard:
+                if base[ch] + limit[ch] > raw[ch]:
+                    self.assertEqual(tio.u16(state, 2 * ch), fused_reference(base[ch], raw[ch]),
+                                     (base[ch], raw[ch]))
+                    checked += 1
+        self.assertGreater(checked, 5000)
+
+    def test_evaluation_order_is_absorbed_by_truncation(self):
+        """The spec expected fused and unfused evaluation to differ in some
+        results. They differ before the truncation (witness below) but never
+        after it: the exact value is (4b + raw)/5 plus less than 0.001, so the
+        three orders the tool knows all truncate to (4b + raw) // 5 over the
+        whole domain the firmware updates with. The toolchain-mismatch probe
+        of validate.py therefore cannot fire on this expression."""
+        witness = next((b, raw) for b in range(1, 400) for raw in range(0, b + 600)
+                       if f32(Fraction(b) * F08 + f32(Fraction(raw) * F02)) != unfused_float(b, raw))
+        b, raw = witness
+        fused = f32(Fraction(b) * F08 + f32(Fraction(raw) * F02))
+        self.assertNotEqual(fused, unfused_float(b, raw))
+        self.assertEqual(int(fused), int(unfused_float(b, raw)))
+
+        def macro(name, expr):
+            body = re.sub(r"\braw\b", "(R_)", expr.replace("capsense_baseline[channel]", "(B_)"))
+            return f"#define {name}(B_, R_) ({body})\n"
+        module = "".join(macro(f"FMA_{mode.upper().replace('-', '_')}", expr)
+                         for mode, expr in replay.FMA_MODES.items())
+        exe = self.native.build("fma-domain", "fma_domain_test.c", module, cflags=replay.CFLAGS)
+        pairs, *bad = map(int, self.native.run_stream(exe, b"", timeout=60).split())
+        self.assertGreater(pairs, 400_000_000)
+        self.assertEqual(bad, [0, 0, 0])
+
+
+class CheckpointTests(ReplayCase):
+    def test_round_trip_is_exact(self):
+        rng = random.Random(5)
+        frames = []
+        for i in range(400):
+            raw = [44000 + rng.randrange(-40, 40) for _ in range(34)]
+            for ch in rng.sample(range(34), 4):
+                raw[ch] += rng.randrange(0, 7000)
+            frames.append(raw)
+        ops = bytearray(replay.op_config(THR, IDENTITY_SHEET) + replay.OP_RESET)
+        for raw in frames:
+            ops += replay.op_frame(raw) + replay.OP_DUMP
+        out = self.engine.run(ops)
+        states = [out[i * 293 + 5:(i + 1) * 293] for i in range(len(frames))]
+        reload = bytearray()
+        for state in states[::7]:
+            reload += replay.op_ckpt(state) + replay.OP_DUMP + replay.OP_DUMP_LOCAL
+        again = self.engine.run(reload)
+        for k, state in enumerate(states[::7]):
+            self.assertEqual(again[k * 576:k * 576 + 288][:285], state[:285])
+            self.assertEqual(again[k * 576 + 288:(k + 1) * 576][:285], state[:285])
+
+    def test_sheet_change_moves_an_active_hold_onto_another_freeze(self):
+        """A 0x08 sheet write during a hold: A1 keeps its hold state but now
+        reads channel 9's raw against freeze[9], which only A2's idle machine
+        kept up to date under the old sheet. The checkpoint taken just before
+        the change must carry it (all 34 freezes) for a restart to reproduce
+        the rest."""
+        sheet0 = list(IDENTITY_SHEET)
+        sheet0[1], sheet0[9] = 9, 1                          # A2 on channel 9, B2 on channel 1
+        sheet1 = list(sheet0)
+        sheet1[0], sheet1[1] = 9, 0                          # A1 moves to channel 9
+        rng = random.Random(9)
+        before = [[40000] * 34 for _ in range(3)]
+        before[1][0] = before[2][0] = 44000                  # A1 held on channel 0
+        after = []
+        for i in range(30):
+            raw = [40000 + rng.randrange(-30, 30) for _ in range(34)]
+            raw[9] = 40000 + (3500 if i < 12 else 0)         # the finger now reads on channel 9
+            after.append(raw)
+        head = bytearray(replay.op_config(THR, sheet0) + replay.OP_RESET)
+        for raw in before:
+            head += replay.op_frame(raw)
+        head += replay.OP_DUMP
+        out = self.engine.run(head)
+        ckpt = out[15:15 + 288]
+        self.assertEqual(replay.unpack_state(ckpt)["holds"][0]["state"], 1)
+        self.assertEqual(replay.unpack_state(ckpt)["freeze"][9], 40000)
+        tail = bytearray(replay.op_config(THR, sheet1))
+        for raw in after:
+            tail += replay.op_frame(raw)
+        tail += replay.OP_DUMP
+        straight = self.engine.run(head + tail)[15 + 288:]
+        restarted = self.engine.run(replay.op_config(THR, sheet0) + replay.op_ckpt(ckpt) + tail)
+        self.assertEqual(straight, restarted)
+        a1 = [straight[5 * i] & 1 for i in range(len(after))]
+        self.assertEqual(a1[:12], [1] * 12)
+        self.assertEqual(a1[14:], [0] * (len(after) - 14))
+        # freeze[9] matters: a checkpoint without it replays differently.
+        broken = bytearray(ckpt)
+        struct.pack_into("<H", broken, tio.CKPT_FREEZE + 18, 50000)
+        other = self.engine.run(replay.op_config(THR, sheet0) + replay.op_ckpt(bytes(broken)) + tail)
+        self.assertNotEqual(other[:5 * len(after)], straight[:5 * len(after)])
+
+    def test_firmware_export_function_is_used_and_matches(self):
+        """The firmware's capsense_trace_export_state() (bytes 0..286 of the
+        checkpoint) must be the inverse of the fixture's import. Spliced here
+        from the layout of the wire-format contract when the module under test
+        predates it."""
+        algo = algo_source()
+        if "capsense_trace_export_state" not in algo.core:
+            algo.core += """
+#if TOUCH_TRACE_ENABLE
+uint8_t capsense_reset_epoch = 0;
+uint8_t capsense_stale_epoch = 0;
+void capsense_trace_export_state(uint8_t *out)
+{
+	uint8_t *hold = &out[136];
+	memcpy(&out[0], capsense_baseline, sizeof(capsense_baseline));
+	memcpy(&out[68], capsense_freeze, sizeof(capsense_freeze));
+	for (uint8_t i = 0u; i < 16u; i++) {
+		hold[0] = capsense_hold_state[i]; hold[1] = capsense_hold_enter_confirm[i];
+		hold[2] = capsense_hold_release_confirm[i]; hold[3] = capsense_hold_rearm_confirm[i];
+		hold[4] = capsense_hold_baseline_cooldown[i];
+		hold[5] = (uint8_t)capsense_hold_duration[i]; hold[6] = (uint8_t)(capsense_hold_duration[i] >> 8);
+		hold[7] = (uint8_t)capsense_hold_peak_envelope[i]; hold[8] = (uint8_t)(capsense_hold_peak_envelope[i] >> 8);
+		hold += 9;
+	}
+	memset(&out[280], 0, 5u);
+	for (uint8_t i = 0u; i < CAPSENSE_CHANNEL_COUNT; i++)
+		if (capsense_touch_status[i] != 0u) out[280u + (i >> 3)] |= (uint8_t)(1u << (i & 7u));
+	out[285] = capsense_reset_epoch;
+	out[286] = capsense_stale_epoch;
+}
+#endif
+"""
+        engine = replay.Engine(algo, native=self.native)
+        self.assertTrue(engine.fw_export)
+        rng = random.Random(2)
+        ops = bytearray(replay.op_config(THR, IDENTITY_SHEET) + replay.OP_RESET)
+        for _ in range(200):
+            raw = [45000 + rng.randrange(-50, 50) + (rng.random() < 0.15) * rng.randrange(0, 6000)
+                   for _ in range(34)]
+            ops += replay.op_frame(raw) + replay.OP_DUMP + replay.OP_DUMP_LOCAL
+        out = engine.run(ops)
+        for i in range(200):
+            chunk = out[i * 581:(i + 1) * 581]
+            self.assertEqual(chunk[5:293], chunk[293:581])
+
+
+class GuardTests(unittest.TestCase):
+    def test_define_needs_the_exact_macro_name(self):
+        constants = replay.parse_constants(source(replay.HEADER_PATH))
+        self.assertEqual(replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=3", constants),
+                         ("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES", 3))
+        for bad in ("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLE=3", "capsense_touch_release_confirm_samples=3",
+                    "TOUCH_RELEASE_CONFIRM_SAMPLES=3", "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES"):
+            with self.assertRaises(replay.DefineError):
+                replay.parse_define(bad, constants)
+        with self.assertRaises(replay.DefineError):
+            replay.parse_define("CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES=three", constants)
+        self.assertEqual(replay.parse_define("CAPSENSE_NOT_A_CONSTANT=1", constants, force=True),
+                         ("CAPSENSE_NOT_A_CONSTANT", 1))
+
+    def test_cfg_const_names_are_header_macros(self):
+        constants = replay.parse_constants(source(replay.HEADER_PATH))
+        for name in tio.CFG_CONST_NAMES:
+            self.assertIn(name, constants)
+        values = {name: constants[name] for name in tio.CFG_CONST_NAMES}
+        self.assertEqual(replay.check_consts(constants, values), [])
+        values["CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES"] += 1
+        self.assertEqual(len(replay.check_consts(constants, values)), 1)
+
+    def test_fma_rewrite_is_guarded(self):
+        core = source(replay.CORE_PATH)
+        module = replay.prepare_module(core)
+        self.assertNotIn(replay.FMA_EXPR, module)
+        self.assertIn(replay.FMA_MODES[replay.DEFAULT_FMA], module)
+        for broken in (core.replace(replay.FMA_EXPR, "(capsense_baseline[channel] * 4 + raw) / 5"),
+                       core.replace(replay.FMA_EXPR, replay.FMA_EXPR + " + " + replay.FMA_EXPR.replace("0.8f", "0.8f")),
+                       core + "\nstatic float extra(float x) { return x * 0.5f; }\n"):
+            with self.assertRaises(replay.AlgoSourceError):
+                replay.prepare_module(broken)
+
+
+class DefineVariantTests(ReplayCase):
+    def test_define_changes_the_decision(self):
+        engine = replay.Engine(self.algo, defines={"CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES": 2},
+                               native=self.native)
+        frames = [[40000] * 34] + [[43000] + [40000] * 33] * 3
+        self.assertEqual([b & 1 for b in self.run_frames(frames)], [0, 1, 1, 1])
+        self.assertEqual([b & 1 for b in self.run_frames(frames, engine=engine)], [0, 0, 1, 1])
+
+
+if __name__ == "__main__":
+    unittest.main()
