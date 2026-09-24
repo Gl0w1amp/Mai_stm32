@@ -46,6 +46,7 @@ class Scenario:
     loss_at: int | None = 1000           # this frame's record is dropped
     rx_glitch_at: int | None = None      # this frame's rx_us is stamped 1000 µs early
     second_boot_frames: int = 0          # frames after an MCU reset
+    quiet: bool = False                  # no noise and no drift: raw = base + presses
     mode1: bool = True
     sim: bool = False
     fma: str = replay.DEFAULT_FMA
@@ -94,6 +95,9 @@ def _raw_frames(sc, rng, frames, presses):
     for i in range(frames):
         raw = []
         for ch in range(34):
+            if sc.quiet:
+                raw.append(base[ch])
+                continue
             drift = int(300 * ((i + 7 * ch) % 400) / 400)
             raw.append(base[ch] + drift + int(rng.gauss(0, noise[ch])))
         for logical, start, length, amp in presses:

@@ -190,6 +190,26 @@ class SyntheticCaptureTests(unittest.TestCase):
         fs = self.scenario.rx_glitch_at + 1
         self.assertEqual(rx[fs] - seg.frames[fs].rx_us, 1000)
 
+    def test_zone_deltas_are_what_the_firmware_compares(self):
+        """B/C/E are stateless: touched exactly when raw minus the baseline the
+        frame left behind exceeds the threshold. Holds this for every replayed
+        frame, so zone_deltas, the ghost check and the Q7 statistics are in
+        the firmware's own units."""
+        sr = self.validation.segments[0]
+        seg, states = sr.segment, sr.replay.states
+        configs = joins.frame_configs(seg)
+        checked = touched = 0
+        for logical in range(zones.ZONE_COUNT):
+            if zones.is_hold(logical):
+                continue
+            for fs, delta in joins.zone_deltas(seg, states, logical).items():
+                bit = seg.frames[fs].bits >> logical & 1
+                self.assertEqual(bool(bit), delta > configs[fs].thresholds[logical], (fs, logical, delta))
+                checked += 1
+                touched += bit
+        self.assertGreater(checked, 15_000)
+        self.assertGreater(touched, 50)
+
     def test_mode1_join_and_publish_markers(self):
         analysis = report.analyze(self.capture, self.validation)
         sa = analysis.segments[0]
@@ -418,6 +438,29 @@ class StaleVariantTests(unittest.TestCase):
         self.assertEqual(replay.link_stalled(a, frame(2, 530), 400, 529), (True, True))
         # not consecutive: the rx gap spans several frames, the recorded evidence decides
         self.assertEqual(replay.link_stalled(a, frame(5, 530, stale=1), 400, 600), (True, False))
+
+
+@unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")
+class MarginalGhostTests(unittest.TestCase):
+    def test_marginal_b_touch_is_seen_in_firmware_units(self):
+        """B1 at threshold 300 and a two-frame +420 bump on a quiet channel:
+        the firmware moves the baseline to b + 84 first, so it compares 336 and
+        touches for one frame. In raw - old baseline units the peak (420)
+        would be over 1.25 x 300 and G-MARGINAL could never fire."""
+        thresholds = tuple(300 if logical == 8 else 2000 for logical in range(34))
+        truth = synth.generate(synth.Scenario(
+            frames=120, quiet=True, thresholds=thresholds, presses=[(8, 60, 2, 840)], reset_at=None,
+            stale_at=None, config_at=None, loss_at=None, mode1=False))
+        v = val.validate(_capture(truth), detail=True)
+        self.assertTrue(v.passed, [c.__dict__ for c in v.checks])
+        sr = v.segments[0]
+        seg = sr.segment
+        self.assertEqual([seg.frames[fs].bits >> 8 & 1 for fs in (60, 61, 62)], [0, 1, 0])
+        self.assertEqual(joins.zone_deltas(seg, sr.replay.states, 8)[61], 336)
+        edges = joins.edges(seg, joins.publishes(seg, sr.fit))
+        ghosts = classify.ghosts(seg, edges, sr.replay.states)
+        self.assertEqual([(g["class"], g["zone"], g["frame_seq"], g["peak"]) for g in ghosts],
+                         [("G-MARGINAL", "B1", 61, 336)])
 
 
 @unittest.skipIf(FW_TEST_REV, "synthetic captures model the working tree's firmware")

@@ -150,10 +150,13 @@ LSOF = 0 only). `rx_us` stamps taken inside the HAL tick update window
 
 `report.html` (self-contained) plus CSV:
 
-- `zones.csv`: per zone the idle σ of raw − reference (from the replayed
-  state), press peaks, the threshold in force and a suggestion
-  `max(8·σ, p99 idle, 0.30·press p5)` (the `mai_touch_analysis` model, now in
-  the firmware's own units), and the runtime resolution (Q7, Q12).
+- `zones.csv`: per zone the idle σ of the value the firmware compares with
+  the threshold (from the replayed states: A/D raw − baseline or freeze
+  before the frame; B/C/E raw − the baseline after the frame, because the
+  standard block moves the baseline 20 % toward raw first), press peaks, the
+  threshold in force and a suggestion `max(8·σ, p99 idle, 0.30·press p5)` (the
+  `mai_touch_analysis` model, in the firmware's own units), and the runtime
+  resolution (Q7, Q12).
 - `edges.csv`: every firmware touch edge (frame or PUBLISH), its decision time
   on the device and host clocks, and for ON edges the physical-onset bracket
   (J6: the last frame below max(3σ idle, 0.15·peak)).
@@ -197,6 +200,7 @@ pin:
 
 - a build with a tuned header replaying exactly, the build's own
   FW_GIT_HASH revision after a header-only commit, and stale-timeout variants;
+- zone deltas in the firmware's units, and a marginal B touch;
 
 ## Not yet
 

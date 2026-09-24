@@ -163,31 +163,38 @@ def frame_configs(seg):
 
 
 def zone_deltas(seg, states, logical):
-    """frame_seq -> raw - reference for one zone, the reference being the state
-    before the frame (freeze while an A/D hold is active, else baseline).
-    Cached per segment, state set and zone: the analyses ask repeatedly."""
+    """frame_seq -> the value the firmware compared with the zone's threshold
+    on that frame, from the replayed states:
+    - A/D (hold machine): raw - baseline before the frame while idle, raw -
+      freeze while a hold is active or confirming its release;
+    - B/C/E: raw - baseline AFTER the frame. capsense_process_standard_block
+      moves the baseline 20 % toward raw first (below the block's variance
+      limit) and compares what is left, so raw - baseline before would read
+      1.25x the firmware's variance.
+    A zero baseline is the first frame after a reset: the firmware takes raw as
+    the baseline, so the value is 0. Cached per segment, state set and zone:
+    the analyses ask repeatedly."""
     cache = seg.__dict__.setdefault("_zone_deltas", {})
     key = (id(states), logical)
     hit = cache.get(key)
     if hit is not None and hit[0] is states and hit[1] == len(states):
         return hit[2]
     configs = frame_configs(seg)
+    h = zones.hold_index(logical)
     out = {}
     for fs in sorted(seg.frames):
-        before = states.get(fs - 1)
-        if before is None:
+        state = states.get(fs) if h is None else states.get(fs - 1)
+        if state is None:
             continue
         frame = seg.frames[fs]
         cfg = configs.get(fs)
         if cfg is None:
             continue
         ch = cfg.sheet[logical]
-        base = tio.u16(before, tio.CKPT_BASELINE + 2 * ch)
-        ref = base
-        h = zones.hold_index(logical)
-        if h is not None and before[tio.CKPT_HOLDS + 9 * h] != 0:
-            ref = tio.u16(before, tio.CKPT_FREEZE + 2 * ch)
-        out[fs] = frame.raw[ch] - ref
+        ref = tio.u16(state, tio.CKPT_BASELINE + 2 * ch)
+        if h is not None and ref and state[tio.CKPT_HOLDS + 9 * h] != 0:
+            ref = tio.u16(state, tio.CKPT_FREEZE + 2 * ch)
+        out[fs] = frame.raw[ch] - ref if ref else 0
     # holding `states` keeps its id from being reused by another dict
     cache[key] = (states, len(states), out)
     return out
