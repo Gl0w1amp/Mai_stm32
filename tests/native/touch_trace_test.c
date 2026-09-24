@@ -1332,9 +1332,16 @@ static int case_lease_semantics(void)
 	return 0;
 }
 
+/* Set by script_overload when its two loss scenarios really happened. */
+static int overload_config_during_loss;
+static int overload_rearm_during_loss;
+
 /* PSoC at 300 fps against the 400 trace slots per second. */
 static void script_overload(uint32_t t)
 {
+	/* As Touch_Task left it: a loss waiting for its resumption. */
+	const int loss_pending = (tt.sync_pending == TOUCH_TRACE_SYNC_LOSS);
+
 	arg_heartbeat = 1u;
 	touched_phys = 0u;
 	if (((t / 60u) % 3u) != 0u) {
@@ -1343,11 +1350,26 @@ static void script_overload(uint32_t t)
 	if ((t / 500u) % 2u) {
 		touched_phys |= 1ull << Flash.touch_sheet[20];
 	}
-	if ((t % 1000u) == 10u) {
+	/* No refresh at 2010 and 3010: the lease lapses at 4010, and the refresh
+	 * of that very pass re-arms it before Touch_Task has seen it dead. The
+	 * host stall from 3980 keeps a loss of the old lease pending across it. */
+	if (t == 4010u) {
+		overload_rearm_during_loss = loss_pending && (tt.lease_armed != 0u) &&
+				((int32_t)(tt.lease_deadline_ms - tick) <= 0);
+	}
+	if (((t % 1000u) == 10u) && (t != 2010u) && (t != 3010u)) {
 		lease(SERIAL_COMMAND_TRANSPORT_VENDOR_HID, 2u, (t == 10u) ? 2u : 1u, 16u);
 	}
 	if (t == 2500u) {
 		Flash.touch_threshold[7] = 1500u;	/* a config change under overload */
+	}
+	/* A config write that lands while a loss waits for its resumption. */
+	if ((t >= 3000u) && (t < 3900u) && (overload_config_during_loss == 0) && loss_pending) {
+		Flash.touch_threshold[9] = 1400u;
+		overload_config_during_loss = 1;
+	}
+	if (t == 3980u) {
+		touch_stall_until = tick + 40u;	/* under the 50 ms watchdog */
 	}
 }
 
@@ -1374,8 +1396,11 @@ static int case_overload(void)
 		run_pass(NULL, t0);
 	}
 	print_counters();
+	printf("X overload_config_during_loss %d\n", overload_config_during_loss);
+	printf("X overload_rearm_during_loss %d\n", overload_rearm_during_loss);
 	CHECK(invariants_ok());
 	CHECK(tt.frames_suppressed_total > 0u);
+	CHECK(overload_config_during_loss && overload_rearm_during_loss);
 	CHECK(replay_trace(&spans, &replayed, &matches) == 0);
 	CHECK((spans >= 10u) && (replayed >= 300u));
 	return 0;

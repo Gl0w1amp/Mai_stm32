@@ -168,7 +168,9 @@ version step); it names the algorithm source even of a dirty build. A CubeIDE
 build with an older `app_version.h` lacks it, and the flags say so.
 
 Sync reason: bit 0 lease start, bit 1 resync (`op=2`), bit 2 config change;
-`0` for the periodic CFG.
+`0` for the periodic CFG. Bits 3..7 are never set. A loss is never a reason:
+when a sync point comes while a loss still waits for its resumption, its frame
+carries RECORDS_LOST instead.
 
 ### CHECKPOINT (`0x30` + k)
 
@@ -225,7 +227,9 @@ that pass, so a CFG describes exactly the configuration that frame used.
   (`ring_drop_total`). Recording resumes at the first frame where 2 slots and
   the staging are free, with a checkpoint of that frame (RECORDS_LOST,
   CKPT_AFTER): its configuration is the recorded one, a change would have raised
-  a sync point. Frames in between count as suppressed.
+  a sync point. Frames in between count as suppressed. A config change, a
+  resync or a new lease before that frame makes it a full sync point instead,
+  with RECORDS_LOST.
 - **Periodic.** A CFG set every 256 recorded frames (when 7 slots are free); a
   checkpoint every checkpoint period (skipped and counted while the staging is
   still being sent).

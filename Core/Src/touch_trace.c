@@ -567,7 +567,13 @@ void touch_trace_on_frame(void)
 			return;
 		}
 		if (full != 0u) {
-			tt_put_cfg(tt.sync_pending);
+			/* A loss can still be pending here: a config write or an op=2
+			 * came before its resumption, or the lease lapsed and was
+			 * re-armed between two frames. RECORDS_LOST on this frame
+			 * already reports it; sync_reason names only what made this a
+			 * full sync point, so bit 3 never goes on the wire. */
+			tt_put_cfg((uint8_t)(tt.sync_pending &
+					(uint8_t)~TOUCH_TRACE_SYNC_LOSS));
 			flags |= TT_FLAG_SYNC | TT_FLAG_CFG_PRECEDES;
 			if ((tt.sync_pending & TOUCH_TRACE_SYNC_LEASE_START) != 0u) {
 				flags |= TT_FLAG_LEASE_FIRST;

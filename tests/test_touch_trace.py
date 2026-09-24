@@ -550,8 +550,18 @@ class OverloadTests(TraceCase):
                    if f["flags"] & (FLAG_RECORDS_LOST | FLAG_CKPT_AFTER) == FLAG_RECORDS_LOST | FLAG_CKPT_AFTER
                    and not f["flags"] & FLAG_SYNC]
         self.assertGreater(len(resumed), 10)
+        # A config write while a loss was pending, and a lease that lapsed and
+        # was re-armed between two frames with the old lease's loss pending:
+        # their sync points name the config change and the lease start only.
+        # The loss marker never reaches the wire (RECORDS_LOST reports it).
+        self.assertEqual((run.counters["overload_config_during_loss"],
+                          run.counters["overload_rearm_during_loss"]), (1, 1))
         self.assertEqual(sorted(c["sync_reason"] for c in cfgs if c["sync_reason"]),
-                         [SYNC_LEASE_START | SYNC_RESYNC, SYNC_CONFIG])
+                         [SYNC_LEASE_START, SYNC_LEASE_START | SYNC_RESYNC, SYNC_CONFIG, SYNC_CONFIG])
+        for c in cfgs:
+            self.assertEqual(c["sync_reason"] & SYNC_LOSS, 0, c["frame_seq"])
+        rearmed = [c for c in cfgs if c["sync_reason"] == SYNC_LEASE_START]
+        self.assertEqual(rearmed[0][0x21]["lease_epoch"], 2)
         self.assertGreater(status[-1]["suppressed"], 0)
         self.assertGreater(status[-1]["ring_drop"], 0)
         self.assertGreater(len(ckpts), 10)       # staging keeps draining
@@ -575,7 +585,7 @@ class RecordTests(TraceCase):
         self.assertGreaterEqual(sum(1 for r in reasons if r & SYNC_CONFIG), 2)
         # A loss resumes with a checkpoint alone: the config is the recorded one.
         self.assertGreater(run.counters["ring_drop_total"], 0)
-        self.assertNotIn(SYNC_LOSS, reasons)
+        self.assertFalse([r for r in reasons if r & SYNC_LOSS])
         resumed = [seq for seq, f in frames.items()
                    if f["flags"] & (FLAG_RECORDS_LOST | FLAG_CKPT_AFTER | FLAG_SYNC | FLAG_CFG_PRECEDES)
                    == FLAG_RECORDS_LOST | FLAG_CKPT_AFTER]

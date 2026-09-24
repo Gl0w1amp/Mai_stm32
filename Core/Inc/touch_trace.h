@@ -26,7 +26,9 @@
 #define TOUCH_TRACE_PUB_STALE 1u
 #define TOUCH_TRACE_PUB_RESET 2u
 
-/* Causes of a sync point (CFG_SHEET sync_reason). */
+/* Causes of a sync point (CFG_SHEET sync_reason). LOSS only marks a pending
+ * loss resumption inside the firmware and is never sent: a loss resumes with a
+ * checkpoint, and RECORDS_LOST on the frame reports it. */
 #define TOUCH_TRACE_SYNC_LEASE_START 0x01u
 #define TOUCH_TRACE_SYNC_RESYNC 0x02u
 #define TOUCH_TRACE_SYNC_CONFIG 0x04u
