@@ -28,11 +28,6 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
-/* Longer than the 24 bytes CFG_ID carries: the truncation flag is set. */
-#ifndef FIXTURE_VERSION
-#define FIXTURE_VERSION "v1.7.3-beta.4-12-gabcdef12-dirty"
-#endif
-
 /* ---- FreeRTOS fakes ---------------------------------------------------- */
 typedef int BaseType_t;
 typedef unsigned int UBaseType_t;
@@ -318,7 +313,9 @@ const FirmwareHeader_t fw_header = {
 	.build_timestamp = "2026-09-24 12:00",
 	.crc32 = 0x5EEDC0DEu,
 };
-const char VERSION[] = FIXTURE_VERSION;
+/* Earlier trace revisions (FW_TEST_REV) copy it into CFG_ID; longer than the
+ * 24 bytes they carried. */
+const char VERSION[] = "v1.7.3-beta.4-12-gabcdef12-dirty";
 #endif
 
 static uint32_t fixture_touch_elapsed(void)

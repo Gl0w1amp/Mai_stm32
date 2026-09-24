@@ -229,14 +229,15 @@ between.
 
 | Kind | Bytes 16..63 |
 |---|---|
-| `0x20` CFG_ID | 16..23 git hash (8 ASCII); 24..26 version major, minor, patch; 27 id flags; 28..31 CRC32 of the image (`0` = not patched by `patch_firmware.py`); 32..35 `FW_ALGO_HASH`; 36..39 `boot_id`; 40..63 version string, NUL-padded, display only |
+| `0x20` CFG_ID | 16..23 git hash (8 ASCII); 24..26 version major, minor, patch; 27 id flags; 28..31 CRC32 of the image (`0` = not patched by `patch_firmware.py`); 32..35 `FW_ALGO_HASH`; 36..39 `boot_id`; 40..63 `0` (before the 144-byte trim, format 1 and the first format-2 builds: the version string, NUL-padded, display only) |
 | `0x21` CFG_SHEET | 16..49 `touch_sheet[34]` (logical to physical); 50 `config_epoch`; 51 `lease_epoch`; 52 sync reason; 53 capsense protocol; 54 legacy payload offset; 55 `CAPSENSE_UART_PROTOCOL_HINT` |
 | `0x22` CFG_THR_A | `touch_threshold[0..23]`, u16, logical |
 | `0x23` CFG_THR_B | 16..35 `touch_threshold[24..33]`; 36 `config_epoch` |
 | `0x24` CFG_CONST | 24 u16: the algorithm constants of `capsense_internal.h`, in the order of `TOUCH_TRACE_CONST_LIST` in `touch_trace.c` (`CAPSENSE_BASELINE_VARIANCE_A` ... `CAPSENSE_LINK_STALE_RELEASE_MS`) |
 
 Id flags: bit 0 the tree was dirty, bit 1 SIM build, bit 2 `FW_ALGO_HASH`
-present, bit 3 version string truncated, bit 4 dirty flag present.
+present, bit 3 version string truncated (only firmware that still sent the
+string), bit 4 dirty flag present.
 `FW_ALGO_HASH` is the first 8 hex digits of `git hash-object
 Core/Src/capsense_core.c` at build time (`scripts/update_version.ps1`, the CI
 version step); it names the algorithm source even of a dirty build.
@@ -436,10 +437,10 @@ game expected and received; see the `[Utils.InputTrace]` description there.
 
 ## Cost
 
-About 4.6 KB of flash on top of v1.7.0-beta.2 (4634 bytes in the objects it
-touches): 3.3 KB for the trace, about 600 bytes for FRAME_P and about 700 for
-the SOF-placed passes (`usb_sof_sync.c` and the pass clock in
-`usb_reporter.c`). About 1.1 KB of RAM (a ring of 8 reports, the checkpoint
+About 4.5 KB of flash on top of v1.7.0-beta.2 (4490 bytes in the objects it
+touches): 3.3 KB for the trace, 750 bytes for FRAME_P and 580 for the
+SOF-placed passes (`usb_sof_sync.c` and the pass clock in `usb_reporter.c`),
+less 144 bytes of trimming. About 1.1 KB of RAM (a ring of 8 reports, the checkpoint
 staging, one report buffer and the previous frame for DELTA12); no heap, no
 USB packet memory, no descriptor change. Touch_Task spends a few microseconds
 per frame after the publish; UsbTx_Task one or two per trace report, at the end
@@ -447,9 +448,10 @@ of its pass. Building with `TOUCH_TRACE_ENABLE=0` removes the trace, `0x2D`
 included; `USB_SOF_SYNC_ENABLE=0` brings back the 1 ms passes.
 
 The design gated the trace at 2.8 KB of flash and 1.2 KB of RAM. RAM is within
-it; flash is not, and whether to raise the gate or trim is still open.
-`tests/test_touch_trace.py` reports the 2.8 KB gate as an expected failure and
-fails on any growth past the measured size.
+it. For flash the owner chose the measured size over cutting diagnostics
+(2026-09-24): over 20 KB of the 92 KB application area stay free (about 23 KB
+with the local toolchain, some 1.6 KB less with CI's).
+`tests/test_touch_trace.py` fails on any growth past it.
 
 ## Source and tests
 

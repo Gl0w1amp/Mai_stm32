@@ -1016,7 +1016,9 @@ static uint8_t usb_reporter_touch_trace_slot_open(uint32_t elapsed, uint32_t now
 
 /* Last step of a UsbTx pass, so no MI_01, vendor or CDC submit of the same
  * pass waits for it. A refused submit commits nothing: the report, and its
- * trace_seq, go again at the next open slot. */
+ * trace_seq, go again at the next open slot. Out of line: inlined into
+ * usb_reporter_service() it cost 64 bytes of flash. */
+__attribute__((noinline))
 static void usb_reporter_touch_trace_submit(uint8_t game_path)
 {
 	uint8_t *report;
@@ -1273,26 +1275,15 @@ void usb_reporter_service(uint8_t debug_flag, uint8_t debug_stream_mode,
 {
 	uint8_t bus_reset;
 #if TOUCH_TRACE_ENABLE
-	uint8_t game_path = 0u;
-
-	if (debug_flag != 0u) {
-		game_path |= TOUCH_TRACE_PATH_DEBUG;
-		if (debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34) {
-			game_path |= TOUCH_TRACE_PATH_RAW_34;
-		}
-	}
-	if (heartbeat_active != 0u) {
-		game_path |= TOUCH_TRACE_PATH_HEARTBEAT;
-	}
-	if (touch_scan_enabled != 0u) {
-		game_path |= TOUCH_TRACE_PATH_TOUCH_SCAN;
-	}
-	if (benchmark_quiet != 0u) {
-		game_path |= TOUCH_TRACE_PATH_BENCHMARK_QUIET;
-	}
-	if (cdc_heartbeat_active != 0u) {
-		game_path |= TOUCH_TRACE_PATH_CDC_HEARTBEAT;
-	}
+	uint8_t debug = (uint8_t)(debug_flag != 0u);
+	uint8_t game_path = (uint8_t)(
+			(debug * TOUCH_TRACE_PATH_DEBUG) |
+			((debug & (uint8_t)(debug_stream_mode == SERIAL_DEBUG_STREAM_MODE_RAW_34)) *
+					TOUCH_TRACE_PATH_RAW_34) |
+			((uint8_t)(heartbeat_active != 0u) * TOUCH_TRACE_PATH_HEARTBEAT) |
+			((uint8_t)(touch_scan_enabled != 0u) * TOUCH_TRACE_PATH_TOUCH_SCAN) |
+			((uint8_t)(benchmark_quiet != 0u) * TOUCH_TRACE_PATH_BENCHMARK_QUIET) |
+			((uint8_t)(cdc_heartbeat_active != 0u) * TOUCH_TRACE_PATH_CDC_HEARTBEAT));
 	/* Before the slot decision: a change makes a STATUS due. */
 	touch_trace_note_game_path(game_path);
 #endif

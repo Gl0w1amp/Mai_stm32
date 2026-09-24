@@ -45,7 +45,6 @@
 #endif
 #define TT_ID_FLAG_DIRTY 0x01u
 #define TT_ID_FLAG_SIM 0x02u
-#define TT_ID_FLAG_VERSION_TRUNCATED 0x08u
 
 #define TT_REPORT_ID 0x31u
 #define TT_FAMILY_VERSION 0x01u
@@ -201,6 +200,7 @@ typedef struct {
 	uint8_t ckpt_part;
 	uint8_t trace_seq;
 	uint8_t tx_source;
+	uint8_t tx_game_path;	/* the report in flight is a FRAME_B or a STATUS */
 	uint32_t last_status_ms;
 	uint32_t tx_status_ms;
 
@@ -218,7 +218,6 @@ _Static_assert((offsetof(touch_trace_usb_counters_t, mode1_stale_after_trace) ==
 		"STATUS copies these counters as blocks");
 
 extern const FirmwareHeader_t fw_header;
-extern const char VERSION[];
 
 static touch_trace_state_t tt;
 
@@ -442,7 +441,6 @@ static void tt_put_cfg(uint8_t sync_reason)
 {
 	uint8_t *report;
 	uint8_t id_flags = TT_ID_FLAG_ALGO_HASH | TT_ID_FLAG_DIRTY_KNOWN;
-	uint8_t i;
 
 	if (FW_DIRTY != 0u) {
 		id_flags |= TT_ID_FLAG_DIRTY;
@@ -457,12 +455,8 @@ static void tt_put_cfg(uint8_t sync_reason)
 	report[24] = (uint8_t)fw_header.version_major;
 	report[25] = (uint8_t)fw_header.version_minor;
 	report[26] = (uint8_t)fw_header.version_patch;
-	for (i = 0u; (i < 24u) && (VERSION[i] != '\0'); i++) {
-		report[40u + i] = (uint8_t)VERSION[i];
-	}
-	if (VERSION[i] != '\0') {
-		id_flags |= TT_ID_FLAG_VERSION_TRUNCATED;
-	}
+	/* 40..63 stay 0: the version string (display only) went to save flash;
+	 * the git hash, the numbers and the CRC name the build. */
 	report[27] = id_flags;
 	/* patch_firmware.py writes the CRC into the image after linking; a plain
 	 * load would be folded to the 0 of the initializer. */
@@ -921,6 +915,8 @@ uint8_t *touch_trace_prepare_send(uint8_t game_path,
 	 * value, so trace_seq gaps only ever mean lost reports. A FRAME_P has no
 	 * send time: its bytes 5..15 are frame fields. */
 	report[4] = tt.trace_seq;
+	tt.tx_game_path = (uint8_t)((source == TT_SRC_STATUS) ||
+			(report[3] == TT_KIND_FRAME_B));
 	if ((report[3] & TT_KIND_FRAME_P) == 0u) {
 		if (report[3] == TT_KIND_FRAME_B) {
 			report[57] = game_path;
@@ -938,12 +934,10 @@ uint8_t *touch_trace_prepare_send(uint8_t game_path,
  * STATUS request it raises is never cleared unsent. */
 void touch_trace_report_sent(void)
 {
-	uint8_t ring_kind = (tt.tx_source == TT_SRC_RING) ?
-			tt.ring[tt.ring_tail & (TT_RING_SLOTS - 1u)][3] : 0u;
-
 	tt.trace_seq++;
-	/* Both carry the game_path of this pass (touch_trace_note_game_path). */
-	if ((tt.tx_source == TT_SRC_STATUS) || (ring_kind == TT_KIND_FRAME_B)) {
+	/* A FRAME_B or STATUS carries the game_path of this pass
+	 * (touch_trace_note_game_path). */
+	if (tt.tx_game_path != 0u) {
 		tt.sent_game_path = tt.game_path;
 	}
 	if (tt.tx_source == TT_SRC_STATUS) {

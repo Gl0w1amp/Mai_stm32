@@ -252,7 +252,7 @@ def _identity_fields(sc, boot_id):
     head = replay._git_ok("rev-parse", "--short=8", "HEAD") or "00000000"
     flags = tio.ID_FLAG_ALGO_HASH | tio.ID_FLAG_DIRTY_KNOWN | (tio.ID_FLAG_SIM if sc.sim else 0)
     return dict(git_hash=head[:8], version=(1, 7, 0), id_flags=flags, crc32=0x5EED5EED,
-                algo_hash=int(algo[:8], 16), boot_id=boot_id, version_string="synthetic")
+                algo_hash=int(algo[:8], 16), boot_id=boot_id, version_string="")
 
 
 def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):

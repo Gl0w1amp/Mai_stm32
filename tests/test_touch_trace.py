@@ -23,10 +23,10 @@ tests/native/touch_trace_capture_test.c covers the capture side (ISR stamp,
 take-lock latch, simulator stamp).
 
 FW_TEST_REV=<rev> builds the "current" side from that revision. Measured on
-662da98: 33 of 40 fail (28) or error (5). The no-lease byte identity passes
-(it then compares the base with itself), so do the size pin (no delta) and the
-two monitor tests that load the working-tree script; the two version-script
-tests skip and the spec flash gate stays an expected failure.
+662da98: 39 of 45 fail (34) or error (5). The no-lease byte identity passes
+(it then compares the base with itself), so do the size gate (no delta) and
+the monitor's lease frames and capture file (they load the working-tree
+script); the two version-script tests skip.
 """
 import os
 import re
@@ -71,9 +71,8 @@ CONST_NAMES = (
     "CAPSENSE_DYNAMIC_FOLLOW_CAP_DENOMINATOR", "CAPSENSE_LINK_STALE_RELEASE_MS",
 )
 
-# Identity the fixture builds with (touch_trace_test.c fw_header / VERSION).
+# Identity the fixture builds with (touch_trace_test.c fw_header).
 FIXTURE_ALGO_HASH = 0x1234ABCD
-FIXTURE_VERSION = "v1.7.3-beta.4-12-gabcdef12-dirty"
 
 SYNC_LEASE_START, SYNC_RESYNC, SYNC_CONFIG, SYNC_LOSS = 0x01, 0x02, 0x04, 0x08
 FLAG_LEASE_FIRST, FLAG_CFG_PRECEDES, FLAG_CKPT_AFTER = 0x04, 0x08, 0x10
@@ -535,11 +534,11 @@ class LeaseSessionTests(TraceCase):
             ident = c["id"]
             self.assertEqual(ident["git"], b"a1b2c3d4")
             self.assertEqual(ident["ver"], (1, 7, 3))
-            self.assertEqual(ident["id_flags"], 0x01 | 0x04 | 0x08 | 0x10)
+            self.assertEqual(ident["id_flags"], 0x01 | 0x04 | 0x10)   # no truncation flag
             self.assertEqual(ident["crc"], 0x5EEDC0DE)
             self.assertEqual(ident["algo"], FIXTURE_ALGO_HASH)
             self.assertEqual(ident["boot_id"], self.leased.counters["boot_id"])
-            self.assertEqual(ident["version"], FIXTURE_VERSION.encode()[:24])
+            self.assertEqual(ident["version"], bytes(24))    # the version string went to save flash
             self.assertEqual(c[0x24]["const"], tuple(constants[name] for name in CONST_NAMES))
             self.assertEqual(c[0x21]["hint"], 0)
             self.assertEqual(c[0x23]["config_epoch"], c["config_epoch"])
@@ -1145,24 +1144,19 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
             "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_VENDOR/Inc",
             "Middlewares/Third_Party/AL94_USB_Composite/COMPOSITE/Class/HID_TOUCH/Inc")
 # Cost of the trace against BASE_REV, summed over the objects it touches, with
-# the Release flags (docs/touch-trace.md "Cost"). The spec's gate (final_spec
-# section 1.2, P2 test 18) is 2.8 KB of flash and 1.2 KB of .bss. The .bss part
-# is met. The flash part is NOT: the first trace measured 3306 B here (image
-# delta 3304 B, GNU Tools for STM32 13.3.rel1). Rev. 2 adds one-report frames
-# (FRAME_P, ~600 B in touch_trace.c) and SOF-placed UsbTx passes (the pass
-# clock in usb_reporter.c and app_freertos.c, ~420 B, and usb_sof_sync.c,
-# 270 B): 4634 B. Amending the spec gate or trimming is the owner's decision
-# and has not been made. Until then:
-# - the spec's flash gate stays below as an expected failure, so every run
-#   reports it, and trimming below it turns into an unexpected success that
-#   fails the run until this is updated;
-# - FLASH_PIN holds the measured size, so any growth fails. Its 34 bytes over
-#   the measurement are for other GCC 13 builds (CI uses Ubuntu's); they are
-#   no budget.
-SPEC_FLASH_GATE = 2800
-SPEC_BSS_GATE = 1200
-FLASH_MEASURED = 4634
-FLASH_PIN = FLASH_MEASURED + 34
+# the Release flags (docs/touch-trace.md "Cost"; GNU Tools for STM32
+# 13.3.rel1). The design gated it at 2.8 KB of flash and 1.2 KB of .bss
+# (final_spec section 1.2, P2 test 18). The first trace measured 3306 B; the
+# one-report frames (FRAME_P) and the SOF-placed UsbTx passes (usb_sof_sync.c
+# and the pass clock) brought it to 4634 B, and trimming (no version string in
+# CFG_ID, the trace submit out of line, the game path in one expression) to
+# 4490 B. On 2026-09-24 the owner set the flash gate to that measured size:
+# over 20 KB of the 92 KB application area stay free. FLASH_GATE fails any
+# growth; its 34 bytes over the measurement are for other GCC 13 builds (CI
+# uses Ubuntu's), not a budget.
+FLASH_MEASURED = 4490
+FLASH_GATE = FLASH_MEASURED + 34
+BSS_GATE = 1200
 
 
 def arm_tool(name):
@@ -1236,21 +1230,12 @@ class SizeGateTests(unittest.TestCase):
             base_text, base_bss = cls.objects_size(base)
             cur_text, cur_bss = cls.objects_size(current)
         cls.delta = (cur_text - base_text, cur_bss - base_bss)
-        print(f"\ntouch trace size: flash +{cls.delta[0]} B (spec gate {SPEC_FLASH_GATE}, pinned at "
-              f"{FLASH_PIN}), .bss +{cls.delta[1]} B (spec gate {SPEC_BSS_GATE})")
+        print(f"\ntouch trace size: flash +{cls.delta[0]} B (gate {FLASH_GATE}), "
+              f".bss +{cls.delta[1]} B (gate {BSS_GATE})")
 
-    def test_trace_does_not_grow_past_its_measured_size(self):
-        self.assertLessEqual(self.delta[0], FLASH_PIN)
-        self.assertLessEqual(self.delta[1], SPEC_BSS_GATE)
-
-    @unittest.expectedFailure
-    def test_trace_fits_the_spec_flash_gate(self):
-        # Fails until the owner amends the gate or the module is trimmed (see
-        # SPEC_FLASH_GATE above). A committed revision measured with
-        # FW_TEST_REV may be the base itself (no delta): not this question.
-        if os.environ.get("FW_TEST_REV"):
-            raise AssertionError("not measured against a committed revision")
-        self.assertLessEqual(self.delta[0], SPEC_FLASH_GATE)
+    def test_trace_fits_its_flash_and_ram_gates(self):
+        self.assertLessEqual(self.delta[0], FLASH_GATE)
+        self.assertLessEqual(self.delta[1], BSS_GATE)
 
 if __name__ == "__main__":
     unittest.main()
