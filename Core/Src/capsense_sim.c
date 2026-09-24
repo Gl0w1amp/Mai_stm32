@@ -11,7 +11,12 @@
 
 #define CAPSENSE_SIMULATED_START_DELAY_MS 1000u
 #define CAPSENSE_SIMULATED_REAL_LINK_HOLD_MS 250u
+/* 5 ms stresses the USB pipeline. A bench check that needs the PSoC's own
+ * rate (a frame every 30 ms, docs/touch-trace.md) overrides it:
+ * scripts/build_firmware.ps1 -SimTouch -SimFrameIntervalMs 30. */
+#ifndef CAPSENSE_SIMULATED_FRAME_INTERVAL_MS
 #define CAPSENSE_SIMULATED_FRAME_INTERVAL_MS 5u
+#endif
 #define CAPSENSE_SIMULATED_BASELINE 1800u
 #define CAPSENSE_SIMULATED_WAVE_DELTA 120u
 #define CAPSENSE_SIMULATED_TOUCH_DELTA_MIN 2300u

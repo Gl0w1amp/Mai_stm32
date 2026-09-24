@@ -4,7 +4,11 @@ param(
     [switch]$SimTouch,
     [switch]$NoClean,
     [switch]$NoVersionUpdate,
-    [switch]$KeepSimBuildArtifacts
+    [switch]$KeepSimBuildArtifacts,
+    # With -SimTouch: generate a frame every N ms instead of 5 (30 = the
+    # PSoC's scan rate, for bench checks of the touch trace at that rate).
+    [ValidateRange(0, 1000)]
+    [int]$SimFrameIntervalMs = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -143,6 +147,10 @@ if ($SimTouch) {
         "-o",
         $ObjectSlash
     )
+    $SimIntervalArg = "-DCAPSENSE_SIMULATED_FRAME_INTERVAL_MS=$($SimFrameIntervalMs)u"
+    if ($SimFrameIntervalMs -gt 0) {
+        $SimArgs += $SimIntervalArg
+    }
     Invoke-Checked $Gcc $SimArgs $RepoRoot
     Remove-BuildOutputs $BuildDir
     Invoke-Checked $Make @("-C", $Configuration, "all") $RepoRoot
@@ -176,7 +184,9 @@ Write-Host "Built firmware: $OutputBin"
 
 if ($SimTouch -and -not $KeepSimBuildArtifacts) {
     Write-Host "Restoring default non-sim build artifacts..."
-    $DefaultArgs = @($SimArgs | Where-Object { $_ -ne "-DCAPSENSE_SIMULATED_TOUCH_ENABLE=1" })
+    $DefaultArgs = @($SimArgs | Where-Object {
+        $_ -ne "-DCAPSENSE_SIMULATED_TOUCH_ENABLE=1" -and $_ -ne $SimIntervalArg
+    })
     Invoke-Checked $Gcc $DefaultArgs $RepoRoot
     Remove-BuildOutputs $BuildDir
     Invoke-Checked $Make @("-C", $Configuration, "all") $RepoRoot
