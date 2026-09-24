@@ -953,6 +953,15 @@ class MonitorTests(unittest.TestCase):
         summary.feed(report(0x10, next(seq), 120))       # a loss resumption says so
         summary.feed(report(0x11, next(seq), 120, flags=0x20 | 0x10))
         self.assertEqual(summary.frame_gaps, 1)
+        # A board reset during the capture (seen on the bench with RESET 0x10):
+        # the reopened board restarts trace_seq and frame_seq; not a gap.
+        summary.reopened()
+        summary.feed(report(0x28, 0, 0))
+        summary.feed(report(0x10, 1, 1))
+        summary.feed(report(0x11, 2, 1, flags=0x40))
+        self.assertEqual((summary.trace_seq_gaps, summary.frame_gaps), (0, 1))
+        text = source("scripts/touch_hid_monitor.py").replace("\r\n", "\n")
+        self.assertRegex(text, r'capture\.note\(f"reopened at .*\n\s+summary\.reopened\(\)')
 
     def test_the_plain_view_reads_mode1_only(self):
         text = source("scripts/touch_hid_monitor.py").replace("\r\n", "\n")

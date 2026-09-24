@@ -132,6 +132,14 @@ class TraceSummary:
         self.cfg_frame_seq = None
         self.status = None
 
+    def reopened(self) -> None:
+        """The board was reopened (unplug, reset, re-enumeration): trace_seq
+        and frame_seq may restart there (a reset board starts both again), so
+        the next report is compared with nothing."""
+        self.trace_seq = None
+        self.frame_seq = None
+        self.cfg_frame_seq = None
+
     def feed(self, report: bytes) -> None:
         if len(report) < 16 or report[0] != REPORT_ID:
             return
@@ -786,6 +794,7 @@ def trace_capture(args: argparse.Namespace) -> int:
                     next_open = now + 1.0
                     if conn is not None:
                         capture.note(f"reopened at {time.perf_counter_ns()} ns")
+                        summary.reopened()
                         lease.attach(conn[2])
                         continue
                 time.sleep(0.05)
