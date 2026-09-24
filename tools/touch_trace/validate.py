@@ -167,8 +167,10 @@ def validate(capture, algo_file=None, algo_rev=None, header_file=None, force=Fal
             continue
         rep = sr.replay
         if not rep.replayable:
-            result.add("replay", WARN, f"nothing replayable ({rep.unsynced_frames} frames without "
-                       "a checkpoint to start from)", scope)
+            result.add("replay", WARN,
+                       f"nothing replayable: {len(rep.spans)} usable checkpoints, none followed by "
+                       f"a recorded frame; {rep.unsynced_frames} frames without a checkpoint to "
+                       "start from", scope)
         elif rep.exact:
             result.add("replay", PASS,
                        f"exact: {rep.frames_matched} frames, {rep.ckpts_matched} checkpoints, "
