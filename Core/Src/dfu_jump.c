@@ -77,6 +77,28 @@ uint8_t Check_DFU_Request(void)
 }
 
 /**
+  * @brief  Drop an Affine bootloader request left over from a bootloader visit
+  * @retval None
+  */
+void Clear_Stale_Affine_Bootloader_Request(void)
+{
+    /* The Affine bootloader reads and clears this word only when no host
+     * talks to it during its 1 s auto-boot window. A flashing host whose first
+     * frame lands inside that window (the Hub's update flow about half the
+     * time, boot_test.py flash --app-jump nearly always) keeps the bootloader,
+     * and its closing BOOT_APP jumps here without a reset and without clearing
+     * the word. The next software reset (a 1P/2P switch, RESET, a watchdog)
+     * then found it and stayed in the bootloader. This app running at all
+     * means the bootloader already chose to start it, so a request still set
+     * now is stale. The 0x25 handler and the reset guard's fault-loop hand-off
+     * set it again right before their resets; the hand-off runs after this. */
+    if (*(volatile uint32_t*)AFFINE_BOOT_REQUEST_ADDRESS == AFFINE_BOOT_REQUEST_SIGNATURE)
+    {
+        *(volatile uint32_t*)AFFINE_BOOT_REQUEST_ADDRESS = 0;
+    }
+}
+
+/**
   * @brief  Jump to DFU mode (STM32 built-in USB DFU bootloader)
   * @retval None
   */

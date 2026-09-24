@@ -82,6 +82,10 @@ int main(void)
   {
     Enhanced_Jump_To_DFU_Mode();
   }
+  /* A flash that ended in BOOT_APP can leave the Affine bootloader request
+   * set, and the next software reset would stay in the bootloader. Clear it
+   * before reset_guard_boot(), whose fault-loop hand-off sets it on purpose. */
+  Clear_Stale_Affine_Bootloader_Request();
   /* Classify this reset and consume any recorded fault before HAL/clock init
    * gets a chance to fail again: Error_Handler() and the fault handlers now
    * reset instead of spinning, and only this boot record keeps that from

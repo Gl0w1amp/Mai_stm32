@@ -457,7 +457,12 @@ read them after the first or second fault.
 **Retained record.** 16 bytes at `0x20007F10`, outside every linker region of the
 application and the bootloader (RAM `LENGTH` `0x7F00` in both). The reserve
 `0x20007F00`-`0x20007FFF` has two tenants: the DFU / bootloader request marker
-word at `0x20007F00` and this record. Its fields are magic `0x5247`,
+word at `0x20007F00` and this record. The Affine bootloader clears its request
+(`0x424F4F54`) only when no host talks to it in its 1 s auto-boot window; a
+flash whose first frame lands inside the window ends with BOOT_APP and left the
+word set, so the next software reset (typically a 1P/2P switch) stayed in the
+bootloader. Since v1.7.0-beta.2 the app clears a stale request at boot, after
+the DFU check and before `reset_guard_boot()` (`tests/test_boot_request_marker.py`). Its fields are magic `0x5247`,
 `consecutive_unhealthy`, the pending fault reason with the armed marker in bit 7,
 fault PC, fault LR and a check word `~(head ^ pc ^ lr)` written last. Garbage
 after power-on and a record torn by a reset both fail the check and read as "no
@@ -584,6 +589,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_deadline_wrap.py` | 19 | Both latched deadlines across 2^31 and 2^32, never-armed, preempted arm; the COM-port heartbeat hold runs the same seven cases (one test, seven subtests) |
 | `test_led_state_timeout.py` | 11 | Complete `led_state.c` with a fake tick and mutex: host timeout re-armed by `LED_CONFIG` below and above 2^31 ms and across the wrap (8); source checks of the locking contract and the re-arm branch (3) |
 | `test_reset_guard.py` | 27 | Complete `reset_guard.c` against fake RCC/IWDG/DBGMCU across simulated boots (18; the `test_real_chain_*` cases boot with `RCC->CSR` == 0 every time, as behind the bootloader); static wiring of every dead end, task loop and intentional reset (9) |
+| `test_boot_request_marker.py` | 5 | Real `Check_DFU_Request()` and `Clear_Stale_Affine_Bootloader_Request()` on a host copy of the `0x20007F00` word: a stale Affine request is cleared at boot, the DFU request still goes to DFU, other values stay; static wiring: `main()` clears after the DFU check and before `reset_guard_boot()`, and only the request and the clear write the word |
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
 | `test_cdc_live_stream.py` | 15 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; only a heartbeat on the COM port selects the binary stream, so a game's handshake and `{HALT}` next to a vendor-HID heartbeat never see `FF 01`; a heartbeat or `{RSET}` / `{HALT}` / `{STAT}` ends debug mode; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
 | `test_command_transport.py` | 20 | Complete `serial_protocol.c`, `usb_reporter.c`, `serial_reports.c` and `serial_commands.c` (every handler, real dispatch) against a fake USB device: replies go back on the transport the command came in on (13 reply paths, per command, whole between binary-stream frames; vendor replies never reach the game's port); the focus stream's JustFloat frames stay whole next to COM-port acks and a full queue; `0x10` / `0x1B` / `0x21` / `0x25` reset at the ack's IN completion plus the 50 ms read grace, never later than the old 100 / 200 ms; `TO_DEBUG_MODE` refused during an IO DLL session or while a game reads the COM port, accepted once the game has gone or when the port's owner asks; debug mode ended by a heartbeat or `{RSET}` / `{HALT}` / `{STAT}`; a late `EXIT_DEBUG_MODE` after that replies ok and leaves the LEDs alone; source checks of the Command_Task loop, the reply router and the removed blind delays |
@@ -611,6 +617,7 @@ proves nothing. Measured on this tree:
 | `v1.6.2-beta.1` | `test_reset_guard.py`, `test_recovery_stats_command.py` | Mostly errors: the module and the handler do not exist there |
 | `v1.6.2-beta.3` | `test_usb_stack.py` | 6 of 18 fail: halt clear (on `0x02` the status stage is queued, then EP0 STALLs), halt round trip, class request to an endpoint, the composite source check (no short-circuit there), and both missing-endpoint cases (with only the core fix reverted these two fail alone; each of the twelve addresses fails on its own, `0x08` and up also reach the HAL as endpoint 8 or more). Goldens and layout rules pass: the descriptors are unchanged |
 | `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
+| `v1.7.0-beta.1` | `test_boot_request_marker.py` | All 5 fail: the clear does not exist there (bench: 0x25, HELLO inside the window, BOOT_APP, then SET_CONTROLLER_ROLE stayed in the bootloader) |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_keyboard_keymap.py` | 6 of 10 fail: the 2P keys, the 2P map after a heartbeat hold, the role-change case, both Select cases (`F5` on `PB10`) and the one-read source check. The 1P ring and `F1 F2 F3 Enter` case and the 1P heartbeat case pass: those bytes must not change |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_cdc_live_stream.py` | 4 of 15 fail: the `{HALT}` / `{RSET}` and handshake cases next to a vendor-HID heartbeat, the binary stream following the COM-port heartbeat, the debug-mode exit |
 | `f939b4f~1` | `test_cdc_live_stream.py` | 9 of 15 fail: the four above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
