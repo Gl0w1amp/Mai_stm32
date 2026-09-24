@@ -26,6 +26,7 @@
 #include "usbd_hid_custom_if.h"
 #include "usb_reporter.h"
 #include "reset_guard.h"
+#include "touch_trace.h"
 #include <string.h>
 
 #define BENCHMARK_EVENT_PAYLOAD 8u
@@ -960,6 +961,39 @@ static void handle_serial_cmd_get_board_info(const serial_command_context_t *ctx
 	sfb_finish_emit(&b);
 }
 
+#if TOUCH_TRACE_ENABLE
+/* TOUCH_TRACE (0x2D): FF 2D 02 <op> <checkpoint period> <cs>; op 1 start or
+ * refresh the trace lease, 2 the same plus a resync (a new host wants a fresh
+ * sync point), 0 stop. Vendor HID only: whoever owns the COM port may be the
+ * game. Never replies: Affine_IO scans every vendor IN report for its own
+ * frames, and support shows in-band as mode-2 reports on MI_05. It changes
+ * nothing a game depends on (heartbeat, debug mode, touch_scan_flag, LEDs,
+ * queues). */
+static void handle_serial_cmd_touch_trace(const serial_command_context_t *ctx)
+{
+	const uint8_t *rxBuffer = ctx->data;
+
+	if ((ctx->transport != SERIAL_COMMAND_TRANSPORT_VENDOR_HID) ||
+			(rxBuffer[2] < 2u)) {
+		return;
+	}
+	switch (rxBuffer[3]) {
+	case 1u:
+		touch_trace_lease_refresh(HAL_GetTick(), rxBuffer[4], 0u);
+		break;
+	case 2u:
+		touch_trace_lease_refresh(HAL_GetTick(), rxBuffer[4],
+				TOUCH_TRACE_SYNC_RESYNC);
+		break;
+	case 0u:
+		touch_trace_lease_stop();
+		break;
+	default:
+		break;
+	}
+}
+#endif
+
 static const serial_command_entry_t serial_command_table[] = {
 	{ SERIAL_CMD_LED, handle_serial_cmd_led },
 	{ SERIAL_CMD_LED_BUTTON, handle_serial_cmd_led_button },
@@ -995,6 +1029,9 @@ static const serial_command_entry_t serial_command_table[] = {
 	{ SERIAL_CMD_GET_LIVE_STATE, handle_serial_cmd_get_live_state },
 	{ SERIAL_CMD_GET_RAW_DEBUG_SNAPSHOT, handle_serial_cmd_get_raw_debug_snapshot },
 	{ SERIAL_CMD_GET_BOARD_INFO, handle_serial_cmd_get_board_info },
+#if TOUCH_TRACE_ENABLE
+	{ SERIAL_CMD_TOUCH_TRACE, handle_serial_cmd_touch_trace },
+#endif
 };
 
 void serial_commands_process_frame(const serial_frame_t *frame,
