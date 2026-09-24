@@ -21,7 +21,9 @@ from . import trace_io as tio
 DEFAULT_SHEET = (0, 16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 17,
                  18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)
 SLOT_US = 5000
-LEASE_START, RESYNC, CONFIG_CHANGE, LOSS = 0x01, 0x02, 0x04, 0x08
+# sync_reason bits. The firmware never sends 0x08 "loss": it resumes after a
+# loss with a checkpoint only (firmware contract 4.3).
+LEASE_START, RESYNC, CONFIG_CHANGE = 0x01, 0x02, 0x04
 
 
 @dataclass
@@ -240,6 +242,7 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
     sync = 0
     since_ckpt = since_cfg = 0
     lost_pending = False
+    resume_pending = False
     counters = {"ring_drop_total": 0, "frames_suppressed_total": 0}
     next_status = None
     recorded = []
@@ -326,10 +329,18 @@ def _boot(sc, rng, engine, sender, boot_id, frames, first_boot):
                        lease_epoch, reason)
             _queue_ckpt(sender, pub_t, fs, states[i], reset_epoch, stale_epoch, config_epoch)
             sync, since_ckpt, since_cfg = 0, 0, 0
+            resume_pending = False          # the full sync point replaces the resumption
+        elif resume_pending:
+            # Recording resumes after a loss with a checkpoint of this frame only:
+            # no CFG set (the configuration is the recorded one) and no SYNC.
+            flags |= tio.FLAG_RECORDS_LOST | tio.FLAG_CKPT_AFTER
+            _queue_ckpt(sender, pub_t, fs, states[i], reset_epoch, stale_epoch, config_epoch)
+            resume_pending = lost_pending = False
+            since_ckpt = 0
+            since_cfg += 1
         elif i == sc.loss_at and first_boot:
             counters["ring_drop_total"] += 1
-            sync |= LOSS
-            lost_pending = True
+            resume_pending = lost_pending = True
             emit_frame = False
         else:
             since_cfg += 1

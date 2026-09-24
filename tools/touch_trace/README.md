@@ -191,13 +191,13 @@ replay like any other but stay out of the PSoC-rate and first-touch numbers.
 ## Synthetic captures and tests
 
 `synth.py` makes captures the way the firmware would: the decision is the
-native replay from a reset, the producer follows the spec's record rules
-(sync points at lease start, config change and loss; checkpoints every 64
-recorded frames; CFG every 256; PUBLISH on stale and reset; STATUS every
-second), UsbTx sends one trace report in slot 2 of each 5 ms window and a
-second in slot 3 under backlog, and the device clock drifts against the host.
-It follows the spec, so it cannot catch a firmware that deviates from it:
-that takes a real capture.
+native replay from a reset, the producer follows the firmware's record rules
+(sync points at lease start and config change; after a loss a checkpoint
+alone, with RECORDS_LOST; checkpoints every 64 recorded frames; CFG every
+256; PUBLISH on stale and reset; STATUS every second), UsbTx sends one trace
+report in slot 2 of each 5 ms window and a second in slot 3 under backlog,
+and the device clock drifts against the host. It models the rules, so it
+cannot catch a firmware that deviates from them: that takes a real capture.
 
 Tests (in the host suite, `python3 -m unittest discover -s tests`):
 `tests/test_capsense_replay.py` (golden A/D and B/C/E sequences, the exact
