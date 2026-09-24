@@ -74,8 +74,11 @@ class NativeBuilder:
     def cleanup(self):
         self.tmp.cleanup()
 
-    def build(self, key, fixture, module, defines=()):
-        """Build tests/native/<fixture> with `module` spliced in; cached by key."""
+    def build(self, key, fixture, module, defines=(), cflags=()):
+        """Build tests/native/<fixture> with `module` spliced in; cached by key.
+        `cflags` go after -O2, so they can refine it (the touch replay adds
+        -ffp-contract=off so the host compiler cannot fuse what the firmware
+        does not)."""
         if key in self.exes:
             return self.exes[key]
         template = (FIXTURES / fixture).read_text(encoding="utf-8")
@@ -84,7 +87,7 @@ class NativeBuilder:
         path = self.out / (key + ".c")
         exe = self.out / (key + (".exe" if os.name == "nt" else ""))
         path.write_text(template.replace(MODULE_MARKER, module), encoding="utf-8")
-        proc = subprocess.run([self.cc, "-std=c11", "-O2", *[f"-D{d}" for d in defines],
+        proc = subprocess.run([self.cc, "-std=c11", "-O2", *cflags, *[f"-D{d}" for d in defines],
                                str(path), "-o", str(exe)], env=self.env,
                               capture_output=True, text=True, timeout=30)
         if proc.returncode:
@@ -126,3 +129,16 @@ class NativeBuilder:
     def run(self, exe, case):
         return subprocess.run([str(exe), str(case)], env=self.env,
                               capture_output=True, text=True, timeout=5)
+
+    def run_stream(self, exe, data, args=(), timeout=None):
+        """Feed `data` (bytes) to the fixture's stdin and return its stdout as
+        bytes. For fixtures that consume a binary op stream: a whole song is
+        several hundred KB each way, so this has no 5 s limit unless given one,
+        and no text-mode newline translation. communicate() drains stdout while
+        it writes stdin, so a large stream cannot deadlock on a full pipe."""
+        proc = subprocess.run([str(exe), *map(str, args)], input=data, env=self.env,
+                              capture_output=True, timeout=timeout)
+        if proc.returncode:
+            raise RuntimeError(f"{Path(exe).name} exited with {proc.returncode}: "
+                               + proc.stderr.decode(errors="replace"))
+        return proc.stdout
