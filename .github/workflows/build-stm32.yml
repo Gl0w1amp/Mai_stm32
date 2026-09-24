@@ -105,6 +105,15 @@ jobs:
         
         echo "Detected version: $VERSION (Major:$MAJOR Minor:$MINOR Patch:$PATCH)"
         
+        # Replay identity for the touch trace (docs/touch-trace.md), the same
+        # as scripts/update_version.ps1 writes it: the blob id of the
+        # capsense_core.c being built, and whether the tree was dirty.
+        ALGO_HASH=$(git hash-object Core/Src/capsense_core.c | cut -c1-8)
+        DIRTY=0
+        if [[ $VERSION == *-dirty ]]; then
+          DIRTY=1
+        fi
+        
         # Create header file
         cat > Core/Inc/app_version.h << EOF
         #ifndef APP_VERSION_H
@@ -116,6 +125,8 @@ jobs:
         #define FW_VER_PATCH $PATCH
         #define FW_GIT_HASH "$GIT_HASH"
         #define FW_BUILD_TIME "$TIMESTAMP"
+        #define FW_ALGO_HASH 0x${ALGO_HASH}u
+        #define FW_DIRTY ${DIRTY}u
         
         #endif // APP_VERSION_H
         EOF
