@@ -15,6 +15,7 @@
 #include "cmsis_os.h"
 #include "gpio.h"
 #include "input_snapshot.h"
+#include "touch_trace.h"
 #include "string.h"
 
 uint8_t uart_dma_buffer[128];
@@ -52,6 +53,12 @@ volatile uint32_t capsense_last_real_frame_tick = 0;
 volatile uint32_t capsense_last_error_tick = 0;
 volatile uint8_t capsense_reset_pending = 0;
 uint8_t debug_channel = 0;
+#if TOUCH_TRACE_ENABLE
+/* Count the two state changes that happen outside capsense_check(), so the
+ * touch trace can replay them: a full reset, and a stale release. */
+uint8_t capsense_reset_epoch = 0;
+uint8_t capsense_stale_epoch = 0;
+#endif
 
 static void capsense_reset_runtime_state(void);
 uint8_t capsense_channel_for_logical(uint8_t logical_index)
@@ -412,6 +419,9 @@ static void capsense_process_standard_block(uint8_t logical_start, uint8_t count
 
 static void capsense_reset_runtime_state(void)
 {
+#if TOUCH_TRACE_ENABLE
+	capsense_reset_epoch++;
+#endif
 	for(uint8_t i = 0;i<CAPSENSE_CHANNEL_COUNT;i++){
 		capsense_baseline[i] = 0;
 		capsense_freeze[i] = 0;
@@ -465,6 +475,9 @@ void capsense_on_boot_button(){
 	 * Without this, reset clears capsense_touch_status before the stale-link
 	 * handler can notice the old press and the shared snapshot retains it. */
 	capsense_input_snapshot_publish();
+#if TOUCH_TRACE_ENABLE
+	touch_trace_on_nonframe_publish(TOUCH_TRACE_PUB_RESET);
+#endif
 }
 
 void capsense_init(){
@@ -518,6 +531,9 @@ uint8_t capsense_handle_link_stale(uint32_t now)
 	}
 
 	if (released) {
+#if TOUCH_TRACE_ENABLE
+		capsense_stale_epoch++;
+#endif
 		/* Clear the full per-hold machine state (matching capsense_reset_runtime_state's
 		 * hold loop) so the link resumes from a pristine IDLE and no stale rearm-inhibit,
 		 * cooldown, peak-envelope or release-level carries over. The learned
@@ -546,6 +562,53 @@ uint8_t capsense_handle_link_stale(uint32_t now)
 
 	return released;
 }
+
+#if TOUCH_TRACE_ENABLE
+/* capsense_touch_status as 5 bytes, logical channel i in bit i%8 of byte i/8
+ * (the MI_05/MI_01 packing), for the touch trace. */
+void capsense_trace_pack_touch_status(uint8_t *dst)
+{
+	memset(dst, 0, 5u);
+	for (uint8_t i = 0u; i < CAPSENSE_CHANNEL_COUNT; i++) {
+		if (capsense_touch_status[i] != 0u) {
+			dst[i >> 3] |= (uint8_t)(1u << (i & 7u));
+		}
+	}
+}
+
+/* Touch trace CHECKPOINT payload bytes 0..286 (docs/touch-trace.md): all the
+ * state the next capsense_check() reads, so an offline replay can start here.
+ * All 34 freeze values, not only the held ones: a non-IDLE hold reads
+ * capsense_freeze[sheet[logical]] and the sheet is read afresh every frame, so
+ * after a sheet write a hold can point at any channel. Left out on purpose:
+ * capsense_hold_prev_raw (written, never read), capsense_hold_release_level
+ * (capsense_check() rewrites it before it reads it; only the debug stream
+ * reads it otherwise) and the stale handler's publish latch (decides a
+ * publish, never a bit). Explicit byte
+ * stores, so the offline replay can splice this file without byte_pack.h. */
+void capsense_trace_export_state(uint8_t *out)
+{
+	uint8_t *hold = &out[136];
+
+	memcpy(&out[0], capsense_baseline, sizeof(capsense_baseline));
+	memcpy(&out[68], capsense_freeze, sizeof(capsense_freeze));
+	for (uint8_t i = 0u; i < 16u; i++) {
+		hold[0] = capsense_hold_state[i];
+		hold[1] = capsense_hold_enter_confirm[i];
+		hold[2] = capsense_hold_release_confirm[i];
+		hold[3] = capsense_hold_rearm_confirm[i];
+		hold[4] = capsense_hold_baseline_cooldown[i];
+		hold[5] = (uint8_t)capsense_hold_duration[i];
+		hold[6] = (uint8_t)(capsense_hold_duration[i] >> 8);
+		hold[7] = (uint8_t)capsense_hold_peak_envelope[i];
+		hold[8] = (uint8_t)(capsense_hold_peak_envelope[i] >> 8);
+		hold += 9;
+	}
+	capsense_trace_pack_touch_status(&out[280]);
+	out[285] = capsense_reset_epoch;
+	out[286] = capsense_stale_epoch;
+}
+#endif
 
 
 

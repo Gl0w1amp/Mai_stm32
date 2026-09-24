@@ -8,6 +8,7 @@
 #define INC_CAPSENSE_SIM_H_
 
 #include "capsense.h"
+#include "touch_trace.h"
 #include <stdint.h>
 
 #ifndef CAPSENSE_SIMULATED_TOUCH_ENABLE
@@ -23,6 +24,14 @@ typedef struct {
 	volatile uint8_t *protocol_version;
 	capsense_uart_stats_t *uart_stats;
 	const uint8_t *logical_to_channel;
+#if TOUCH_TRACE_ENABLE
+	/* Receive time of a generated frame for the touch trace, as the UART ISR
+	 * stamps a real one; NULL = not wanted. Not tied to
+	 * CAPSENSE_SIMULATED_TOUCH_ENABLE: build_firmware.ps1 -SimTouch rebuilds
+	 * capsense_sim.c alone, and both files must agree on this layout. */
+	volatile uint32_t *last_frame_us;
+	uint32_t now_us;
+#endif
 } capsense_sim_context_t;
 
 void capsense_sim_reset(uint32_t now);

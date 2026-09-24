@@ -8,11 +8,17 @@
 
 #include "FreeRTOS.h"
 #include "task.h"
+#include "touch_trace.h"
 #include <string.h>
 
 static input_snapshot_t latest_input_snapshot;
 static uint8_t latest_input_snapshot_valid = 0u;
 static uint32_t next_input_snapshot_seq = 0u;
+#if TOUCH_TRACE_ENABLE
+/* Button publishes move latest_input_snapshot.seq on as well, so the seq of
+ * the touch publish is kept apart. Only Touch_Task publishes touch. */
+static uint32_t last_touch_seq = 0u;
+#endif
 
 static void input_snapshot_pack_touch_bits(uint8_t *dst, const uint8_t *touch_status)
 {
@@ -34,6 +40,9 @@ void input_snapshot_reset(void)
 	memset(&latest_input_snapshot, 0, sizeof(latest_input_snapshot));
 	latest_input_snapshot_valid = 0u;
 	next_input_snapshot_seq = 0u;
+#if TOUCH_TRACE_ENABLE
+	last_touch_seq = 0u;
+#endif
 	taskEXIT_CRITICAL();
 }
 
@@ -55,6 +64,9 @@ void input_snapshot_publish_touch(const uint16_t *strength_values,
 	latest_input_snapshot.seq = next_input_snapshot_seq++;
 	latest_input_snapshot.tick_ms = tick_ms;
 	latest_input_snapshot_valid = 1u;
+#if TOUCH_TRACE_ENABLE
+	last_touch_seq = latest_input_snapshot.seq;
+#endif
 	taskEXIT_CRITICAL();
 }
 
@@ -90,3 +102,11 @@ uint8_t input_snapshot_get_latest(input_snapshot_t *snapshot_out)
 
 	return valid;
 }
+
+#if TOUCH_TRACE_ENABLE
+/* One aligned word, written by Touch_Task only: a plain load is atomic. */
+uint32_t input_snapshot_last_touch_seq(void)
+{
+	return last_touch_seq;
+}
+#endif

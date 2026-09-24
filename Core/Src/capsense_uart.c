@@ -10,9 +10,20 @@
 #include "cmsis_os.h"
 #include "serial_checksum.h"
 #include "critical_section.h"
+#include "touch_trace.h"
 #include "string.h"
 
 extern DMA_HandleTypeDef hdma_uart4_rx;
+
+#if TOUCH_TRACE_ENABLE
+/* Microsecond receive time of the last accepted frame (UART4 ISR, or the
+ * simulator), and what the task took with the frame: latched under the take
+ * lock, so a frame the ISR accepts after the take cannot mix into them. */
+volatile uint32_t capsense_last_frame_us = 0u;
+uint32_t capsense_published_frame_us = 0u;
+uint32_t capsense_published_isr_count = 0u;
+uint8_t capsense_published_frame_sim = 0u;
+#endif
 
 static bool capsense_data_proc(uint8_t *uart_dma_buffer);
 static bool capsense_data_proc_legacy(uint8_t *uart_dma_buffer);
@@ -89,6 +100,9 @@ static uint8_t capsense_accept_packet(const uint8_t *data, uint8_t lock_protocol
 	}
 	capsense_last_real_frame_tick = HAL_GetTick();
 	capsense_last_good_frame_tick = capsense_last_real_frame_tick;
+#if TOUCH_TRACE_ENABLE
+	capsense_last_frame_us = touch_trace_now_us();
+#endif
 	capsense_frame_counter++;
 	capsense_data_ready = 1;
 	return 1;
@@ -110,6 +124,9 @@ static uint8_t capsense_accept_legacy_packet(const uint8_t *data, uint8_t payloa
 	capsense_protocol1_confirm_count = 0;
 	capsense_last_real_frame_tick = HAL_GetTick();
 	capsense_last_good_frame_tick = capsense_last_real_frame_tick;
+#if TOUCH_TRACE_ENABLE
+	capsense_last_frame_us = touch_trace_now_us();
+#endif
 	capsense_frame_counter++;
 	capsense_data_ready = 1;
 	return 1;
@@ -504,6 +521,10 @@ uint8_t capsense_take_latest_snapshot(void)
 		.protocol_version = &capsense_protocol_version,
 		.uart_stats = &capsense_uart_stats,
 		.logical_to_channel = Flash.touch_sheet,
+#if TOUCH_TRACE_ENABLE
+		.last_frame_us = &capsense_last_frame_us,
+		.now_us = touch_trace_now_us(),
+#endif
 	};
 
 	capsense_sim_maybe_generate(&sim_context, HAL_GetTick());
@@ -523,6 +544,14 @@ uint8_t capsense_take_latest_snapshot(void)
 #endif
 		{
 			memcpy(&Touch, &capsense_rx_touch, sizeof(Touch));
+#if TOUCH_TRACE_ENABLE
+			capsense_published_frame_us = capsense_last_frame_us;
+			capsense_published_isr_count = capsense_frame_counter;
+			/* Only a UART accept moves the real-frame tick along with the
+			 * good-frame tick; the simulator moves the good one alone. */
+			capsense_published_frame_sim = (uint8_t)(capsense_last_good_frame_tick !=
+					capsense_last_real_frame_tick);
+#endif
 			snapshot_ready = 1;
 		}
 		capsense_data_ready = 0;

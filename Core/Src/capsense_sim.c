@@ -5,6 +5,7 @@
  */
 
 #include "capsense_sim.h"
+#include "touch_trace.h"
 
 #include <stddef.h>
 
@@ -191,6 +192,11 @@ void capsense_sim_maybe_generate(const capsense_sim_context_t *ctx,
 	capsense_sim_generate_frame(ctx, now);
 	capsense_sim_last_emit_tick = now;
 	*ctx->last_good_frame_tick = now;
+#if TOUCH_TRACE_ENABLE
+	if (ctx->last_frame_us != NULL) {
+		*ctx->last_frame_us = ctx->now_us;
+	}
+#endif
 	(*ctx->frame_counter)++;
 	*ctx->data_ready = 1u;
 	if (*ctx->protocol_version == 0u) {

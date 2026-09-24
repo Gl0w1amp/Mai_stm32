@@ -38,5 +38,8 @@ void input_snapshot_publish_touch(const uint16_t *strength_values,
 		uint32_t tick_ms);
 void input_snapshot_publish_buttons(const uint8_t *button_bits, uint32_t tick_ms);
 uint8_t input_snapshot_get_latest(input_snapshot_t *snapshot_out);
+/* seq of the last touch publish: the touch trace joins MI_05 reports on it.
+ * Built only with the touch trace (touch_trace.h). */
+uint32_t input_snapshot_last_touch_seq(void);
 
 #endif /* INC_INPUT_SNAPSHOT_H_ */
