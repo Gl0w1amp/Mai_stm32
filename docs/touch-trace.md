@@ -270,6 +270,11 @@ The state after frame `frame_seq`, 288 bytes, 48 per part (part k at offsets
 
 Bytes 0..286 come from `capsense_trace_export_state()` in `capsense_core.c`.
 
+From the A/D release tail on (`CAPSENSE_REARM_TAIL`), bit 7 of a hold's rearm
+confirm byte is the tail flag and its low bits are the inhibit frames; while
+the flag is set on an idle hold, the peak envelope holds the lowest delta
+since the release (the debug stream's release level shows that value).
+
 ### STATUS (`0x28`)
 
 | Off | Field |

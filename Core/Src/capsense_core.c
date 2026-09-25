@@ -60,6 +60,11 @@ uint8_t capsense_reset_epoch = 0;
 uint8_t capsense_stale_epoch = 0;
 #endif
 
+/* The rearm counter carries the inhibit frames in its low bits and the
+ * release-tail flag in bit 7. */
+_Static_assert(CAPSENSE_POST_RELEASE_INHIBIT_FRAMES < CAPSENSE_REARM_TAIL,
+		"the post-release inhibit must fit under the tail flag");
+
 static void capsense_reset_runtime_state(void);
 uint8_t capsense_channel_for_logical(uint8_t logical_index)
 {
@@ -213,7 +218,9 @@ static void capsense_reset_hold_contact(uint8_t logical, uint8_t hold_index, uin
 	capsense_hold_duration[hold_index] = 0;
 	capsense_hold_enter_confirm[hold_index] = 0;
 	capsense_hold_release_confirm[hold_index] = 0;
-	capsense_hold_rearm_confirm[hold_index] = CAPSENSE_POST_RELEASE_INHIBIT_FRAMES;
+	/* Every release starts a tail; the first idle frame clears it when the
+	 * delta is already at or under the enter threshold. */
+	capsense_hold_rearm_confirm[hold_index] = CAPSENSE_POST_RELEASE_INHIBIT_FRAMES | CAPSENSE_REARM_TAIL;
 	capsense_hold_prev_raw[hold_index] = raw;
 	capsense_hold_baseline_cooldown[hold_index] = CAPSENSE_BASELINE_COOLDOWN_FRAMES;
 	capsense_hold_state[hold_index] = CAPSENSE_HOLD_STATE_IDLE;
@@ -289,14 +296,39 @@ static void capsense_process_hold_block(uint8_t logical_start, uint8_t hold_offs
 		capsense_hold_release_level[hold_index] = static_release_threshold;
 
 		if(state == CAPSENSE_HOLD_STATE_IDLE){
+			uint8_t rearm = capsense_hold_rearm_confirm[hold_index];
 			capsense_freeze[channel] = capsense_baseline[channel];
-			if(capsense_hold_peak_envelope[hold_index] > 0){
+			if((rearm & CAPSENSE_REARM_TAIL) != 0u){
+				/* Release tail (CAPSENSE_REARM_TAIL). The peak envelope, which an idle
+				 * zone does not use otherwise, holds the lowest delta since the
+				 * release: a lifting finger only falls and never re-enters from here,
+				 * a new press has to rise clearly above that minimum. Measured from
+				 * the minimum, not the previous frame, so the test does not depend on
+				 * the PSoC frame rate. */
+				uint16_t tail_min = capsense_hold_peak_envelope[hold_index];
+				uint16_t tail_delta = variance_idle > 0 ? (uint16_t) variance_idle : 0u;
+				if(tail_delta < tail_min){
+					tail_min = tail_delta;
+				}
+				capsense_hold_peak_envelope[hold_index] = tail_min;
+				if(variance_idle <= (int) enter_threshold){
+					rearm &= (uint8_t) ~CAPSENSE_REARM_TAIL;
+				}else if((rearm == CAPSENSE_REARM_TAIL) &&
+						((uint32_t) (tail_delta - tail_min) >
+						((uint32_t) enter_threshold * CAPSENSE_TAIL_RISE_NUMERATOR) / CAPSENSE_TAIL_RISE_DENOMINATOR)){
+					rearm = 0u;
+				}
+				capsense_hold_rearm_confirm[hold_index] = rearm;
+			}else if(capsense_hold_peak_envelope[hold_index] > 0){
 				uint16_t follow_target = capsense_follow_target(enter_threshold, 0);
 				capsense_hold_peak_envelope[hold_index] =
 						capsense_update_follow_level(capsense_hold_peak_envelope[hold_index], follow_target);
 			}
-			if(capsense_hold_rearm_confirm[hold_index] > 0){
-				capsense_hold_rearm_confirm[hold_index]--;
+			if(rearm > 0){
+				if((rearm & (uint8_t) ~CAPSENSE_REARM_TAIL) != 0u){
+					rearm--;
+				}
+				capsense_hold_rearm_confirm[hold_index] = rearm;
 				capsense_hold_enter_confirm[hold_index] = 0;
 				capsense_touch_status[logical] = 0;
 				capsense_hold_duration[hold_index] = 0;

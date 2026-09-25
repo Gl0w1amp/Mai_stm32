@@ -40,6 +40,11 @@ GOLDEN_CONSTANTS = {
     "CAPSENSE_BASELINE_COOLDOWN_FRAMES": 8,
 }
 
+# Constants the decision reads that CFG_CONST does not carry (see
+# test_recorded_constants_override_the_header).
+UNRECORDED_CONSTANTS = ["CAPSENSE_REARM_TAIL", "CAPSENSE_TAIL_RISE_DENOMINATOR",
+                        "CAPSENSE_TAIL_RISE_NUMERATOR"]
+
 
 def algo_source():
     """The firmware under test: FW_TEST_REV or the working tree."""
@@ -157,7 +162,9 @@ class GoldenTests(ReplayCase):
         hold = lambda s: replay.unpack_state(s)["holds"][0]
         self.assertEqual(hold(states[1])["peak_envelope"], 2625)     # 7/8 of 3000
         self.assertEqual(hold(states[3])["peak_envelope"], 2406)     # falls by ceil(875/4)
-        self.assertEqual(hold(states[4])["rearm_confirm"], 2)
+        # low bits: the inhibit frames; bit 7 (CAPSENSE_REARM_TAIL) is the release
+        # tail, see ReleaseTailTests
+        self.assertEqual(hold(states[4])["rearm_confirm"] & 0x7F, 2)
         self.assertEqual(hold(states[5])["baseline_cooldown"], 7)
         self.assertEqual(replay.unpack_state(states[7])["freeze"][0], 40000)
 
@@ -166,6 +173,72 @@ class GoldenTests(ReplayCase):
         bits, states = self.run_frames(frames, dump=True)
         self.assertEqual([b >> zones.INDEX["D3"] & 1 for b in bits], [0, 1, 1])
         self.assertEqual(replay.unpack_state(states[2])["holds"][10]["state"], 1)
+
+
+class ReleaseTailTests(ReplayCase):
+    """A/D release tail (CAPSENSE_REARM_TAIL): after a release the zone may
+    not re-enter while its delta is still decaying above the threshold; a
+    rise of more than threshold/4 over the lowest delta since the release
+    (a new press) re-enters after the usual inhibit frames, and a delta at or
+    under the threshold ends the tail. A1, threshold 2000, baseline 40000."""
+    TAIL_CONSTANTS = {"CAPSENSE_REARM_TAIL": 0x80, "CAPSENSE_TAIL_RISE_NUMERATOR": 1,
+                      "CAPSENSE_TAIL_RISE_DENOMINATOR": 4, "CAPSENSE_POST_RELEASE_INHIBIT_FRAMES": 2,
+                      "CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES": 2, "CAPSENSE_DYNAMIC_FOLLOW_CAP_NUMERATOR": 7,
+                      "CAPSENSE_DYNAMIC_FOLLOW_CAP_DENOMINATOR": 8}
+    # idle, a 10000 press, then a drop the dynamic release ends on its
+    # second frame (index 4) with the delta still 2.5x the threshold
+    PRESS = [40000, 50000, 50000, 47000, 45000]
+
+    def setUp(self):
+        wrong = {k: (v, self.engine.constants.get(k)) for k, v in self.TAIL_CONSTANTS.items()
+                 if self.engine.constants.get(k) != v}
+        if wrong:
+            self.fail(f"the tail sequences assume other constants: {wrong}; re-derive them")
+
+    def a1(self, values):
+        bits, states = self.run_frames([[v] + [40000] * 33 for v in values], dump=True)
+        return [b & 1 for b in bits], [replay.unpack_state(s)["holds"][0] for s in states]
+
+    def test_a_decaying_tail_never_re_enters(self):
+        """The recorded v1.7.1-beta.1 firmware re-entered at index 7 (3000 >
+        2000 once the two inhibit frames were over): 294 such re-triggers in
+        three field songs. The tail stays released until the delta is back
+        under the threshold; a press after that enters as usual."""
+        tail = [44000, 43500, 43000, 42800, 42600, 42400, 42200]
+        bits, holds = self.a1(self.PRESS + tail + [41500, 43000, 43000])
+        self.assertEqual(bits, [0, 1, 1, 1, 0] + [0] * 7 + [0, 1, 1])
+        self.assertEqual(holds[4]["rearm_confirm"], 0x82)
+        self.assertEqual([h["rearm_confirm"] for h in holds[5:12]], [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+        # the envelope holds the running minimum of the tail's delta
+        self.assertEqual([h["peak_envelope"] for h in holds[5:12]], [4000, 3500, 3000, 2800, 2600, 2400, 2200])
+        self.assertEqual(holds[12]["rearm_confirm"], 0)
+
+    def test_a_new_press_rises_out_of_the_tail_after_the_inhibit(self):
+        """A rise of 5000 over the minimum re-enters, but not before the two
+        inhibit frames are over (index 7, as the old firmware)."""
+        bits, holds = self.a1(self.PRESS + [44000, 49000, 49000, 49000])
+        self.assertEqual(bits, [0, 1, 1, 1, 0, 0, 0, 1, 1])
+        self.assertEqual(holds[7]["state"], 1)
+        self.assertEqual(holds[7]["rearm_confirm"], 0)
+
+    def test_the_rise_counts_from_the_lowest_delta_not_the_last_frame(self):
+        """3800 -> 4200 is +400 (not over 500 = threshold/4): no entry; 4600 is
+        +800 over the minimum 3800 although only +400 over the frame before:
+        entry. The test does not depend on how finely the PSoC samples a rise."""
+        tail = [44000, 43800, 43800, 44200]
+        bits, holds = self.a1(self.PRESS + tail + [44600])
+        self.assertEqual(bits, [0, 1, 1, 1, 0, 0, 0, 0, 0, 1])
+        self.assertEqual(holds[8]["peak_envelope"], 3800)
+
+    def test_a_reset_clears_the_tail(self):
+        values = self.PRESS + [44000]
+        ops = bytearray(replay.op_config(THR, IDENTITY_SHEET) + replay.OP_RESET)
+        for v in values:
+            ops += replay.op_frame([v] + [40000] * 33)
+        ops += replay.OP_RESET + replay.op_frame([40000] * 34) + replay.OP_DUMP
+        out = self.engine.run(ops)
+        state = replay.unpack_state(out[5 * len(values) + 5:])
+        self.assertEqual(state["holds"][0]["rearm_confirm"], 0)
 
 
 class FloatTests(ReplayCase):
@@ -377,7 +450,9 @@ class GuardTests(ReplayCase):
         self.assertIn(f"{release}={header[release] + 1}", engine.defines())
         self.assertEqual(engine.header_differences(),
                          [f"{release}: firmware {header[release] + 1}, header {header[release]}"])
-        self.assertEqual(engine.unrecorded_referenced(), [])
+        # CFG_CONST is a fixed 24 x u16 record; the release-tail constants came
+        # later and replay from the header at the revision FW_ALGO_HASH names.
+        self.assertEqual(engine.unrecorded_referenced(), UNRECORDED_CONSTANTS)
         what_if = engine.derive(defines={"CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES": 2})
         self.assertEqual(what_if.constants[release], header[release] + 1)
         self.assertEqual(what_if.effective_constants["CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES"], 2)

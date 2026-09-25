@@ -66,6 +66,18 @@
 
 #define CAPSENSE_DYNAMIC_FOLLOW_CAP_DENOMINATOR 8
 
+/* A/D release tail. Bit 7 of the rearm counter marks a zone released on a
+ * relative drop while its delta may still be above the enter threshold (a
+ * finger lifting off decays over several ~14 ms PSoC frames). Until the delta
+ * is back at or under the threshold, the zone enters again only on a rise of
+ * more than TAIL_RISE_NUMERATOR/TAIL_RISE_DENOMINATOR x threshold above the
+ * lowest delta since the release, so a decaying tail cannot re-trigger. */
+#define CAPSENSE_REARM_TAIL 0x80
+
+#define CAPSENSE_TAIL_RISE_NUMERATOR 1
+
+#define CAPSENSE_TAIL_RISE_DENOMINATOR 4
+
 #define CAPSENSE_DEBUG_FOCUS_FLOAT_COUNT 6u
 
 #define CAPSENSE_DEBUG_RAW_FLOAT_COUNT 34u
