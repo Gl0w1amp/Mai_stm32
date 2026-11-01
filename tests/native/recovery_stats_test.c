@@ -22,6 +22,7 @@ static led_ws2812_recovery_stats_t fake_led;
 static usb_reporter_watchdog_stats_t fake_usb;
 static usb_cdc_tx_stats_t fake_cdc;
 static usb_touch_hid_stats_t fake_touch;
+static button_reclosure_stats_t fake_reclosure;
 static int guard_gets,capsense_gets,led_gets,usb_gets,resets;
 static int sent; static uint8_t frame[128]; static uint16_t frame_len;
 
@@ -32,6 +33,7 @@ void capsense_debug_stats_get(capsense_debug_stats_t *stats_out) { *stats_out=fa
 void capsense_debug_stats_reset(void) { resets++; }
 void led_ws2812_recovery_stats_get(led_ws2812_recovery_stats_t *out) { led_gets++; *out=fake_led; }
 void usb_reporter_watchdog_stats_get(usb_reporter_watchdog_stats_t *out) { usb_gets++; *out=fake_usb; }
+void button_reclosure_stats_get(button_reclosure_stats_t *out) { *out=fake_reclosure; }
 void usb_reporter_touch_hid_stats_reset(void) { resets++; }
 void usb_reporter_touch_hid_stats_snapshot(usb_touch_hid_stats_t *stats_out) { *stats_out=fake_touch; }
 void usb_cdc_tx_stats_reset(void) { resets++; }
@@ -48,6 +50,7 @@ static void restart(void) {
     memset(&fake_guard,0,sizeof(fake_guard)); memset(&fake_capsense,0,sizeof(fake_capsense));
     memset(&fake_capsense_debug,0,sizeof(fake_capsense_debug)); memset(&fake_led,0,sizeof(fake_led));
     memset(&fake_usb,0,sizeof(fake_usb)); memset(&fake_cdc,0,sizeof(fake_cdc)); memset(&fake_touch,0,sizeof(fake_touch));
+    memset(&fake_reclosure,0,sizeof(fake_reclosure));
     guard_gets=capsense_gets=led_gets=usb_gets=resets=sent=0; frame_len=0u; memset(frame,0xCC,sizeof(frame));
 }
 static void request(void (*handler)(const serial_command_context_t *),uint8_t cmd,const uint8_t *payload,uint8_t n) {
@@ -74,13 +77,14 @@ int main(int argc,char **argv) {
     if(test==0) {
         /* Layout version 1, byte for byte. Neighbouring fields of every source
          * carry their own pattern, so a swapped or leaked field shows up. */
-        static const uint8_t expected[49]={
+        static const uint8_t expected[57]={
             0x01,0x04,0x08,0x02,0x01,
             0xF5,0xC2,0x00,0x08, 0xED,0xFF,0xFF,0xFF,
             0x44,0x33,0x22,0x11,
             0xA4,0xA3,0xA2,0xA1, 0xB4,0xB3,0xB2,0xB1, 0xC4,0xC3,0xC2,0xC1,
             0xD4,0xD3,0xD2,0xD1, 0xE4,0xE3,0xE2,0xE1, 0xF4,0xF3,0xF2,0xF1,
-            0x94,0x93,0x92,0x91, 0x84,0x83,0x82,0x81};
+            0x94,0x93,0x92,0x91, 0x84,0x83,0x82,0x81,
+            0x74,0x73,0x72,0x71, 0x64,0x63,0x62,0x61};
         memset(&fake_capsense,0x5A,sizeof(fake_capsense));
         fake_guard.last_reset_cause=RESET_GUARD_CAUSE_WATCHDOG; fake_guard.last_fault_reason=RESET_GUARD_FAULT_STACK_OVERFLOW;
         fake_guard.consecutive_unhealthy=2u; fake_guard.watchdog_running=1u; fake_guard.safe_mode=0u;
@@ -89,6 +93,7 @@ int main(int argc,char **argv) {
         fake_led.dma_error_count=0xA1A2A3A4u; fake_led.recovery_count=0xB1B2B3B4u; fake_led.timeout_recovery_count=0xC1C2C3C4u;
         fake_usb.cdc_abort_count=0xD1D2D3D4u; fake_usb.custom_abort_count=0xE1E2E3E4u; fake_usb.vendor_abort_count=0xF1F2F3F4u;
         fake_usb.keyboard_abort_count=0x91929394u; fake_usb.touch_abort_count=0x81828384u;
+        fake_reclosure.swallowed_count=0x71727374u; fake_reclosure.delayed_count=0x61626364u;
         request(handle_serial_cmd_get_recovery_stats,SERIAL_CMD_GET_RECOVERY_STATS,NULL,0u);
         CHECK(SERIAL_CMD_GET_RECOVERY_STATS==0x2C);
         if(frame_is(0x2Cu,expected,sizeof(expected))) return 1;
@@ -97,7 +102,7 @@ int main(int argc,char **argv) {
         CHECK(frame_len<=VENDOR_REPORT_SIZE); CHECK(frame_len<=SERIAL_FRAME_BUILDER_CAP);
     } else if(test==1) {
         static const uint8_t running[][3]={{0u,0u,0x00u},{1u,0u,0x01u},{0u,1u,0x02u},{1u,1u,0x03u},{0x80u,0x40u,0x03u}};
-        uint8_t zeros[49]={0}; zeros[0]=1u;
+        uint8_t zeros[57]={0}; zeros[0]=1u;
         /* A board that never recovered from anything: only the version is set. */
         request(handle_serial_cmd_get_recovery_stats,SERIAL_CMD_GET_RECOVERY_STATS,NULL,0u);
         if(frame_is(0x2Cu,zeros,sizeof(zeros))) return 1;

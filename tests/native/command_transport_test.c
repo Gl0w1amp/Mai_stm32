@@ -313,6 +313,7 @@ void capsense_uart_stats_reset(void) {}
 void capsense_debug_stats_get(capsense_debug_stats_t *stats_out) { memset(stats_out, 0, sizeof(*stats_out)); }
 void capsense_debug_stats_reset(void) {}
 void led_ws2812_recovery_stats_get(led_ws2812_recovery_stats_t *out) { memset(out, 0, sizeof(*out)); }
+void button_reclosure_stats_get(button_reclosure_stats_t *out) { memset(out, 0, sizeof(*out)); }
 void reset_guard_get_info(reset_guard_info_t *out) { memset(out, 0, sizeof(*out)); }
 void reset_guard_prepare_intentional_reset(void) { event(EV_PREPARE); }
 void Request_DFU_Mode_And_Reset(void) { event(EV_DFU); reset_tick = tick; longjmp(reset_jmp, EV_DFU); }

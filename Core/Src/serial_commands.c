@@ -26,6 +26,7 @@
 #include "usbd_hid_custom_if.h"
 #include "usb_reporter.h"
 #include "reset_guard.h"
+#include "button.h"
 #include "touch_trace.h"
 #include <string.h>
 
@@ -480,6 +481,7 @@ static void handle_serial_cmd_get_recovery_stats(const serial_command_context_t 
 	capsense_uart_stats_t capsense;
 	led_ws2812_recovery_stats_t led;
 	usb_reporter_watchdog_stats_t usb;
+	button_reclosure_stats_t reclosure;
 	serial_frame_builder_t b;
 	uint8_t flags = 0u;
 
@@ -495,6 +497,7 @@ static void handle_serial_cmd_get_recovery_stats(const serial_command_context_t 
 	capsense_uart_stats_get(&capsense);
 	led_ws2812_recovery_stats_get(&led);
 	usb_reporter_watchdog_stats_get(&usb);
+	button_reclosure_stats_get(&reclosure);
 
 	if (guard.watchdog_running != 0u) {
 		flags |= RECOVERY_STATS_FLAG_WATCHDOG_RUNNING;
@@ -524,6 +527,8 @@ static void handle_serial_cmd_get_recovery_stats(const serial_command_context_t 
 	sfb_put(&b, &usb.vendor_abort_count, sizeof(usb.vendor_abort_count));
 	sfb_put(&b, &usb.keyboard_abort_count, sizeof(usb.keyboard_abort_count));
 	sfb_put(&b, &usb.touch_abort_count, sizeof(usb.touch_abort_count));
+	sfb_put(&b, &reclosure.swallowed_count, sizeof(reclosure.swallowed_count));
+	sfb_put(&b, &reclosure.delayed_count, sizeof(reclosure.delayed_count));
 	sfb_finish_emit(&b);
 }
 

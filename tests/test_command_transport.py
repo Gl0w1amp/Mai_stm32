@@ -41,7 +41,7 @@ from native_harness import NativeBuilder, function, no_includes, source
 HEADERS = ("Core/Inc/input_snapshot.h", "Core/Inc/byte_pack.h", "Core/Inc/serial_checksum.h",
            "Core/Inc/serial_protocol.h", "Core/Inc/usb_reporter.h", "Core/Inc/serial_reports.h",
            "Core/Inc/serial_commands.h", "Core/Inc/benchmark.h", "Core/Inc/debug_mode.h",
-           "Core/Inc/app_state.h", "Core/Inc/flash.h", "Core/Inc/reset_guard.h",
+           "Core/Inc/app_state.h", "Core/Inc/flash.h", "Core/Inc/reset_guard.h", "Core/Inc/button.h",
            "Core/Inc/capsense_uart.h", "Core/Inc/capsense_debug.h", "Core/Inc/capsense.h",
            "Core/Inc/led_types.h", "Core/Inc/led_state.h", "Core/Inc/led_ws2812.h",
            "Core/Inc/dfu_jump.h")

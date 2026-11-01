@@ -85,6 +85,32 @@ The wait ends no later than the fixed delay these commands used before: 100 ms
 for `0x10` and `0x1B`, 200 ms for `0x21` and `0x25`, measured from the command.
 An ack the host never collects (COM port closed) costs no more than that.
 
+## Button Re-closure Filter
+
+`button_scan` reads the pins every 3 ms and filters each of the 8 ring keys and
+6 function pins on its own, before anything reaches the keyboard HID or the
+Custom HID button bitmap:
+
+- A closure more than 21 ms after the last opening is a press and is reported on
+  the scan that sees it.
+- A closure within 21 ms of the last opening is reported only after it has stayed
+  closed for 18 ms. If it opens first it is dropped, and that opening restarts
+  the 21 ms.
+- A release is reported on the scan that sees it, so hold-note releases do not
+  move.
+
+The limits come from 7,184 closures in 18 played sessions: closures in that band
+last 9-12 ms at the median and mostly at most 18 ms, and few come more than 21 ms
+after an opening. Replaying those closures through `button.c` drops 1,926 and
+delays 59 by 18 ms. A deliberate re-press inside the 21 ms comes out 18 ms late,
+and one that stays closed for 18 ms or less is lost. A press whose contact
+first blips for a few ms is delayed too: in 6 of those closures the blip was reported and the
+real press came 18 ms late.
+
+`GET_RECOVERY_STATS` (`0x2C`) counts both outcomes. Host tools now see filtered
+bits on `0x82`, so a capture no longer shows the rebounds the filter dropped. SIM
+images generate their button presses after the filter.
+
 ## Keyboard HID
 
 In direct mode (the game runs segatools' built-in `mai2io`/`aimeio`, no IO DLL)

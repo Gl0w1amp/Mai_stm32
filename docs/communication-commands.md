@@ -189,12 +189,12 @@ had left or not.
 | `0x26` | `GET_CAPSENSE_DEBUG_STATS` | Empty or `01` | `FF 26 14 [...] [CS]` | Read debug stream enqueue counters. Payload `01` resets counters before reading. |
 | `0x28` | `GET_LIVE_STATE` | None | `FF 28 0A [Btn0_L] [Btn0_H] [Btn1] [Touch0..6] [CS]` | Read the buttons and the touch bits once, in the layout of the [Auto Scan Report](#auto-scan-report-0x01); the button bits are in [Button Bytes](#button-bytes). A request with a payload is ignored. Not to be confused with the Touch Scan Frame, whose start byte is also `0x28`. |
 | `0x29` | `GET_TOUCH_HID_STATS` | Empty or `01` | `FF 29 30 [...] [CS]` | Read dedicated Touch HID frame/part/drop counters. Payload `01` resets counters before reading. See [Touch HID Protocol](touch-hid-protocol.md). |
-| `0x2C` | `GET_RECOVERY_STATS` | None | `FF 2C 31 [49 bytes] [CS]` | Read-only. Reset-guard fault record plus the capsense, WS2812 and USB in-flight-watchdog recovery counters. There is no reset form: a request with any payload is ignored without a reply. See [GET_RECOVERY_STATS (0x2C)](#get_recovery_stats-0x2c). |
+| `0x2C` | `GET_RECOVERY_STATS` | None | `FF 2C 39 [57 bytes] [CS]` | Read-only. Reset-guard fault record plus the capsense, WS2812 and USB in-flight-watchdog recovery counters and the button re-closure counters. There is no reset form: a request with any payload is ignored without a reply. See [GET_RECOVERY_STATS (0x2C)](#get_recovery_stats-0x2c). |
 | `0x2D` | `TOUCH_TRACE` | 2 bytes (`op`, `period`) | None | Touch trace lease, **Vendor HID only**, never replies. `op=1` starts or refreshes the lease, `op=2` does the same and asks for a sync point (a host that starts reading), `op=0` stops it. `period` asks for a checkpoint every `period` recorded frames (`0` = only at sync points). While leased, MI_05 carries mode-2 trace reports next to the unchanged touch stream. See [TOUCH_TRACE (0x2D)](#touch_trace-0x2d). |
 
 #### GET_RECOVERY_STATS (0x2C)
 
-Request: `FF 2C 00 2B`. Reply: `FF 2C 31 [49-byte payload] [CS]`, 53 bytes, sent
+Request: `FF 2C 00 2B`. Reply: `FF 2C 39 [57-byte payload] [CS]`, 61 bytes, sent
 like the other stats replies as one Vendor HID report, or as one CDC packet when
 the request came in on the COM port. Offsets below are payload offsets (frame
 offset = payload offset + 3).
@@ -217,6 +217,8 @@ offset = payload offset + 3).
 | 37 | u32 | USB `vendor_abort_count` |
 | 41 | u32 | USB `keyboard_abort_count` |
 | 45 | u32 | USB `touch_abort_count` |
+| 49 | u32 | Button `reclosure_swallowed_count`: re-closures dropped (firmware after v1.7.1-beta.2) |
+| 53 | u32 | Button `reclosure_delayed_count`: re-closures reported after the 18 ms hold (firmware after v1.7.1-beta.2) |
 
 **Versioning rule:** the frame grows by appending fields only; existing offsets
 never move. Hosts key on `layout_version`, read the fields they know, take the

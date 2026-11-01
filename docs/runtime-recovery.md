@@ -593,6 +593,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_recovery_stats_command.py` | 6 | Byte-exact `0x2C` reply, one-report size, flags, no reset form, older frames pinned, opcode unique |
 | `test_cdc_live_stream.py` | 15 | Complete `usb_reporter.c` with the real frame builders and the real `{STAT}` / `{HALT}` / `HEART_BEAT` handlers: a heartbeat does not take the COM port from a game that enabled touch scan; a heartbeat on the COM port takes it back for a CDC IO DLL; only a heartbeat on the COM port selects the binary stream, so a game's handshake and `{HALT}` next to a vendor-HID heartbeat never see `FF 01`; a heartbeat or `{RSET}` / `{HALT}` / `{STAT}` ends debug mode; rate limit, debug, benchmark-quiet and RAW_34 gating unchanged |
 | `test_command_transport.py` | 20 | Complete `serial_protocol.c`, `usb_reporter.c`, `serial_reports.c` and `serial_commands.c` (every handler, real dispatch) against a fake USB device: replies go back on the transport the command came in on (13 reply paths, per command, whole between binary-stream frames; vendor replies never reach the game's port); the focus stream's JustFloat frames stay whole next to COM-port acks and a full queue; `0x10` / `0x1B` / `0x21` / `0x25` reset at the ack's IN completion plus the 50 ms read grace, never later than the old 100 / 200 ms; `TO_DEBUG_MODE` refused during an IO DLL session or while a game reads the COM port, accepted once the game has gone or when the port's owner asks; debug mode ended by a heartbeat or `{RSET}` / `{HALT}` / `{STAT}`; a late `EXIT_DEBUG_MODE` after that replies ok and leaves the LEDs alone; source checks of the Command_Task loop, the reply router and the removed blind delays |
+| `test_button_reclosure.py` | 8 | Complete `button.c` against fake GPIO at one scan per 3 ms: measured rebound shapes and chains dropped, a real re-press 18 ms late with no extra edge, both limits, first press and release undelayed, function pins filtered, counters |
 | `test_keyboard_keymap.py` | 10 | Complete `usb_reporter.c` with a fake role getter: a 1P board sends the unchanged `W E D C X Z A Q` + `F1 F2 F3 Enter` bytes, a 2P board segatools' 2P numpad keys with the same function keys; on both boards `PB10` sends `3` (1P Select) and `PB11` keypad `*` (2P Select), both held both usages, never `F5`/`F6`; under a heartbeat only `Enter` passes on both, Select included; a role change between any two reads never mixes the two maps (8, with the unknown-case check); source checks that the role is set before USB starts, changes only on the way to the `0x1B` reset and is read once per report (2) |
 | `test_led_button_command.py` | 12 | Real `LED_BUTTON` handler on the complete `led_state.c`: the four payload layouts (24, 25, 32, 56) render as before, every other length renders nothing and does not take host control |
 | `test_legacy_ascii_echo.py` | 2 | The game's ASCII touch-panel init through the real parser and handler: every ratio/sensitivity echo lands on the CDC COM port, none on vendor HID (fails on v1.3.0 to v1.4.1) |
@@ -738,6 +739,14 @@ before and after every step and keep the raw replies with the notes.
 - [ ] Open and close the CDC COM port (game or terminal) under USBPcap: every
       `CLEAR_FEATURE(ENDPOINT_HALT)` on `0x02` or `0x84` completes, with no STALL
       on EP0. Note whether usbser sends them at all.
+
+**Buttons**
+
+- [ ] Press and release each ring key and each function pin: the first press and
+      every release show on `0x82` with no added delay.
+- [ ] Play a chart on the keys that rebound most, then read `0x2C`: the swallowed
+      count rises and the delayed count stays small. Fast re-presses of one key
+      all register.
 
 **Touch trace**
 

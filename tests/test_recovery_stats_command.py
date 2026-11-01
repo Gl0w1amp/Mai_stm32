@@ -13,7 +13,8 @@ from native_harness import NativeBuilder, function, no_includes, source
 
 RETIRED_OPCODES = {0x17, 0x1C, 0x1D, 0x1E, 0x1F, 0x20}
 HEADERS = ("serial_protocol.h", "serial_checksum.h", "input_snapshot.h", "serial_reports.h",
-           "reset_guard.h", "capsense_uart.h", "capsense_debug.h", "led_ws2812.h", "usb_reporter.h")
+           "reset_guard.h", "capsense_uart.h", "capsense_debug.h", "led_ws2812.h", "usb_reporter.h",
+           "button.h")
 BUILDER = ("void sfb_begin(", "void sfb_put(", "void sfb_put_u8(", "void sfb_finish_emit(",
            "uint8_t serial_stats_reset_guard(")
 HANDLERS = ("get_capsense_uart_stats", "get_usb_cdc_stats", "get_touch_hid_stats",
