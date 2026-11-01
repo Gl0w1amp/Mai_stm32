@@ -1160,7 +1160,10 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 # still fails any growth: the A/D release tail (+40 B).
 FLASH_MEASURED = 4490
 FLASH_ALGO = 40
-FLASH_GATE = FLASH_MEASURED + FLASH_ALGO + 34
+# serial_commands.c is measured too: FLASH_STATS is the same kind of growth, the
+# button re-closure counters in the 0x2C reply (+26 B).
+FLASH_STATS = 26
+FLASH_GATE = FLASH_MEASURED + FLASH_ALGO + FLASH_STATS + 34
 BSS_GATE = 1200
 
 
