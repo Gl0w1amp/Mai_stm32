@@ -175,6 +175,16 @@ class GoldenTests(ReplayCase):
         self.assertEqual(replay.unpack_state(states[2])["holds"][10]["state"], 1)
 
 
+class HighIdleTests(ReplayCase):
+    def test_a_channel_idling_above_60000_never_touches(self):
+        """Fails on v1.7.1: the A/D idle baseline was capped at 60000, so a
+        channel resting at 65000 read as a 5000-count touch from its second
+        frame on and never released."""
+        bits, states = self.run_frames([[65000] * 34] * 20, dump=True)
+        self.assertEqual(set(bits), {0})
+        self.assertEqual(set(replay.unpack_state(states[-1])["baseline"]), {65000})
+
+
 class ReleaseTailTests(ReplayCase):
     """A/D release tail (CAPSENSE_REARM_TAIL): after a release the zone may
     not re-enter while its delta is still decaying above the threshold; a

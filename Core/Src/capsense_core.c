@@ -271,7 +271,9 @@ static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, u
 		updated /= CAPSENSE_BASELINE_RISE_DENOMINATOR;
 	}
 
-	capsense_baseline[channel] = updated > 60000 ? 60000 : (uint16_t) updated;
+	/* A weighted mean of two uint16_t values, so it fits. No ceiling: the old
+	 * 60000 cap turned a channel idling above it into a permanent touch. */
+	capsense_baseline[channel] = (uint16_t) updated;
 }
 
 static void capsense_process_hold_block(uint8_t logical_start, uint8_t hold_offset)
