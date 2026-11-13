@@ -56,10 +56,14 @@ static uint32_t benchmark_cycles(void)
 
 uint64_t benchmark_cycles64(void)
 {
-	uint32_t now = benchmark_cycles();
+	uint32_t now;
 	uint64_t full;
 
+	/* Read the counter inside the critical section: a task that read it
+	 * before, was preempted, and then compared against a later reader's
+	 * benchmark_last_cycles would count a wrap that never happened. */
 	taskENTER_CRITICAL();
+	now = benchmark_cycles();
 	if (now < benchmark_last_cycles) {
 		benchmark_cycles_high++;
 	}
