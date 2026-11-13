@@ -580,6 +580,35 @@ static int case_missing_endpoint_requests_when_addressed(void)
 	return 0;
 }
 
+/* A class OUT request to the CDC interface arms EP0 to receive its data stage
+ * into hcdc->data[] (512 bytes). SET_LINE_CODING (7 bytes) still is; a request
+ * with a longer data stage must be a Request Error, not received past it. */
+static int case_cdc_class_out_length_is_bounded(void)
+{
+	static const uint16_t too_long[] = {8u, 64u, 512u, 576u, 0xFFFFu};
+
+	boot(1u);
+	enumerate();
+	clear_events();
+	cdc_control_calls = 0u;
+	setup(0x21u, 0x20u, 0u, 3u, 7u); /* SET_LINE_CODING, CDC interface 3 */
+	CHECK(count_events(EV_RX, 0x00) == 1u);
+	CHECK(events[event_count - 1u].kind == EV_RX && events[event_count - 1u].a == 7u);
+	CHECK(count_events(EV_STALL, -1) == 0u);
+	for (unsigned i = 0u; i < sizeof(too_long) / sizeof(too_long[0]); i++) {
+		clear_events();
+		setup(0x21u, 0x20u, 0u, 3u, too_long[i]);
+		if ((count_events(EV_RX, 0x00) != 0u) || (count_events(EV_STALL, 0x80) != 1u) ||
+				(count_events(EV_TX, -1) != 0u)) {
+			fprintf(stderr, "wLength %u:\n", too_long[i]);
+			dump_events();
+			return 1;
+		}
+	}
+	CHECK(cdc_control_calls == 0u);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int test = (argc > 1) ? atoi(argv[1]) : -1;
@@ -593,6 +622,7 @@ int main(int argc, char **argv)
 	case 5: return case_interface_requests_still_route();
 	case 6: return case_missing_endpoint_requests_when_configured();
 	case 7: return case_missing_endpoint_requests_when_addressed();
+	case 8: return case_cdc_class_out_length_is_bounded();
 	default:
 		fprintf(stderr, "unknown case %d\n", test);
 		return 2;

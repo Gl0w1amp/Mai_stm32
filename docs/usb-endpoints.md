@@ -203,6 +203,12 @@ to do on a halt clear, so the request completes normally. Class or vendor
 requests addressed to an endpoint are STALLed (Request Error), because no
 interface defines one.
 
+A class request to the CDC interface with a host-to-device data stage longer
+than 7 bytes is a Request Error. The data stage is received into the class's
+512-byte `hcdc->data[]`, and the only such request the CDC uses is the 7-byte
+`SET_LINE_CODING`. Up to `v1.7.1` the host's `wLength` was armed unchecked, so
+a longer one was received past the array.
+
 A standard request for an endpoint the device does not have is a Request Error
 too (USB 2.0 9.4): the core answers it before it looks anything up. That covers
 a direction the endpoint number lacks (`0x03`, `0x87`), numbers past the eight

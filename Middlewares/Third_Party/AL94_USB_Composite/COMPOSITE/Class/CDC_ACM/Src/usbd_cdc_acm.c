@@ -1810,6 +1810,14 @@ static uint8_t USBD_CDC_Setup(USBD_HandleTypeDef *pdev,
         len = MIN(CDC_REQ_MAX_DATA_SIZE, req->wLength);
         (void)USBD_CtlSendData(pdev, (uint8_t *)hcdc->data[windex_to_ch], len);
       }
+      else if (req->wLength > CDC_REQ_MAX_DATA_SIZE)
+      {
+        /* The data stage lands in hcdc->data[] and only the 7-byte
+         * SET_LINE_CODING is used: a longer one would be received past the
+         * array, so it is a Request Error. */
+        USBD_CtlError(pdev, req);
+        ret = USBD_FAIL;
+      }
       else
       {
         hcdc->CmdOpCode = req->bRequest;

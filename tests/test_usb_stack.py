@@ -361,6 +361,12 @@ class UsbEndpointRequestTests(unittest.TestCase):
         # endpoint itself (0x0A: OUT_ep[10] again) and only EP0 IN.
         self.run_case(7)
 
+    def test_cdc_class_out_data_stage_is_bounded(self):
+        # Fails on v1.7.1: a class OUT request to the CDC interface armed EP0
+        # with the host's wLength into the 512-byte hcdc->data[], so wLength
+        # 576 or 0xFFFF was received past it.
+        self.run_case(8)
+
     def test_no_class_acts_on_an_endpoint_request(self):
         # The composite answers endpoint-recipient requests itself and never
         # hands them to a class (usbd_composite.c). That is only right while no
