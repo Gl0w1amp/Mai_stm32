@@ -1157,9 +1157,10 @@ INCLUDES = ("Drivers/STM32G4xx_HAL_Driver/Inc", "Drivers/STM32G4xx_HAL_Driver/In
 # capsense_core.c is one of the measured objects, so an algorithm change
 # there moves the figure without costing the trace anything. FLASH_ALGO is
 # that growth since the gate was set, measured the same way, so FLASH_GATE
-# still fails any growth: the A/D release tail (+40 B).
+# still fails any growth: the A/D release tail (+40 B) and the A/D idle
+# baseline's recovery (+60 B).
 FLASH_MEASURED = 4490
-FLASH_ALGO = 40
+FLASH_ALGO = 100
 # serial_commands.c is measured too: FLASH_STATS is the same kind of growth, the
 # button re-closure counters in the 0x2C reply (+26 B).
 FLASH_STATS = 26

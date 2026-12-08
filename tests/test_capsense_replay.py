@@ -42,7 +42,7 @@ GOLDEN_CONSTANTS = {
 
 # Constants the decision reads that CFG_CONST does not carry (see
 # test_recorded_constants_override_the_header).
-UNRECORDED_CONSTANTS = ["CAPSENSE_REARM_TAIL", "CAPSENSE_TAIL_RISE_DENOMINATOR",
+UNRECORDED_CONSTANTS = ["CAPSENSE_BASELINE_RECOVER_STEP", "CAPSENSE_REARM_TAIL", "CAPSENSE_TAIL_RISE_DENOMINATOR",
                         "CAPSENSE_TAIL_RISE_NUMERATOR"]
 
 
@@ -249,6 +249,137 @@ class ReleaseTailTests(ReplayCase):
         out = self.engine.run(ops)
         state = replay.unpack_state(out[5 * len(values) + 5:])
         self.assertEqual(state["holds"][0]["rearm_confirm"], 0)
+
+
+class BaselineRatchetTests(ReplayCase):
+    """Hold-block (A/D) idle baseline. Up to v1.7.2-beta.1 it fell by a fifth
+    of any dip, without limit, but rose only while the raw stayed within
+    RISE_MARGIN (128) of it. So a few one-frame negative spikes (a hand moving
+    in) left the raw more than 128 above the baseline for good, and the
+    zone's delta read high for the rest of the session ("the outer ring's
+    values go up after a while"), and once that offset passed the margin the
+    baseline no longer followed an upward drift of the raw either. Now, above
+    the margin and under min(variance limit, threshold/2), it climbs
+    RECOVER_STEP per frame while no channel is touched. The fall is
+    unchanged. A1, baseline 40000, threshold 2000."""
+    CONSTANTS = {"CAPSENSE_BASELINE_RISE_MARGIN": 128, "CAPSENSE_BASELINE_VARIANCE_A": 1000,
+                 "CAPSENSE_BASELINE_RISE_DENOMINATOR": 50, "CAPSENSE_BASELINE_FALL_DENOMINATOR": 5,
+                 "CAPSENSE_BASELINE_RECOVER_STEP": 1}
+    DIPS = [40000, 39624, 40000, 39624, 40000, 39624]   # three -376 one-frame spikes
+
+    def setUp(self):
+        wrong = {k: (v, self.engine.constants.get(k)) for k, v in self.CONSTANTS.items()
+                 if self.engine.constants.get(k) != v}
+        if wrong:
+            self.fail(f"the baseline sequences assume other constants: {wrong}; re-derive them")
+
+    def run_a1(self, frames, thr=THR):
+        """frames: (A1 raw, {logical name: raw}) pairs, the rest at 40000.
+        Returns (bits, A1 baseline) per frame."""
+        ops = bytearray(replay.op_config(thr, IDENTITY_SHEET) + replay.OP_RESET)
+        for a1, others in frames:
+            raw = [40000] * 34
+            raw[0] = a1
+            for name, value in others.items():
+                raw[zones.INDEX[name]] = value
+            ops += replay.op_frame(raw) + replay.OP_DUMP
+        out = self.engine.run(ops)
+        step = 5 + 288
+        bits = [int.from_bytes(out[i * step:i * step + 5], "little") for i in range(len(frames))]
+        base = [replay.unpack_state(out[i * step + 5:(i + 1) * step])["baseline"][0] for i in range(len(frames))]
+        return bits, base
+
+    def a1(self, values, thr=THR):
+        return self.run_a1([(v, {}) for v in values], thr)
+
+    def test_the_fall_is_unchanged(self):
+        """The fall decides how soon a zone is ready again after a real drop (a
+        baseline seeded with a hand on the zone at a reseed), so it is left as
+        on v1.7.2-beta.1: a fifth of the gap per frame. 5000 over the idle
+        level, a threshold+50 press registers after 21 idle frames, not 20."""
+        _, base = self.a1([40000, 39624])
+        self.assertEqual(base, [40000, 39924])
+        idle = [45000] + [40000] * 21
+        bits, base = self.a1(idle + [42050])
+        self.assertEqual(base[:4], [45000, 44000, 43200, 42560])
+        self.assertEqual([b & 1 for b in bits[:-1]], [0] * 22)
+        self.assertEqual(bits[-1] & 1, 1)
+        bits, _ = self.a1(idle[:-1] + [42050])
+        self.assertEqual(bits[-1] & 1, 0)
+
+    def test_spikes_between_touches_stay_bounded_and_recover(self):
+        """A dense worst case: every 0.54 s a hand hovers (+300), drives a
+        one-frame -376 spike and touches another zone. On v1.7.2-beta.1 the
+        baseline sinks to the spikes' floor and stays there. Now each spike's
+        fall (a fifth of the gap) is paid back by the recovery between
+        touches, so it settles about 240 under the idle level (the field
+        traces never come near this) and is back within the slow follow's
+        dead band once the spikes stop."""
+        cycle = ([(40300, {})] * 4 + [(39624, {})] + [(40300, {})] * 4
+                 + [(40000, {"B2": 45000})] * 10 + [(40000, {})] * 20)
+        bits, base = self.run_a1(cycle * 100 + [(40000, {})] * 400)
+        self.assertEqual({b & 1 for b in bits}, {0})
+        self.assertGreater(min(base), 40000 - 300)
+        self.assertGreaterEqual(base[-1], 40000 - 49)
+
+    def test_an_offset_over_the_recovery_band_is_not_recovered(self):
+        """The limit of the recovery: with threshold 2755 the band ends at the
+        variance limit (1000), so an offset of 2300 (what one field unit showed
+        on A3 after play, on v1.7.2-beta.1) stays until a reseed. The recovery
+        is what keeps such an offset from building up in the first place."""
+        thr = (2755,) + THR[1:]
+        bits, base = self.a1([40000] + [42300] * 50, thr)
+        self.assertEqual(set(base), {40000})
+        self.assertEqual({b & 1 for b in bits}, {0})
+
+    def test_spikes_leave_no_stuck_offset(self):
+        """Fails on v1.7.2-beta.1: the second spike took the baseline to 39864
+        and the raw, back at 40000, stayed 136 over it from then on."""
+        bits, base = self.a1(self.DIPS + [40000] * 400)
+        self.assertEqual(set(bits), {0})
+        self.assertGreaterEqual(base[-1], 40000 - 49)    # the 1/50 rise's own dead band
+
+    def test_an_offset_above_the_margin_recovers_one_count_per_frame(self):
+        """Fails on v1.7.2-beta.1: a raw 300 over the baseline (an offset left by
+        an earlier dip, or a step in the raw) never moved it."""
+        _, base = self.a1([40000] + [40300] * 5)
+        self.assertEqual(base, [40000, 40001, 40002, 40003, 40004, 40005])
+        bits, base = self.a1([40000] + [40300] * 400)
+        self.assertEqual(set(bits), {0})
+        self.assertGreaterEqual(base[-1], 40300 - 49)
+
+    def test_a_press_after_spikes_needs_the_same_raw_as_on_a_clean_baseline(self):
+        """Fails on v1.7.2-beta.1: after the spikes a raw of 41900 (100 under the
+        threshold over the true idle level) read as a touch. Now it does not,
+        and 42050 enters on its first frame, as on a clean baseline."""
+        settle = [40000] * 400
+        clean, _ = self.a1([40000] * 6 + settle + [41900, 41900, 42050])
+        after, _ = self.a1(self.DIPS + settle + [41900, 41900, 42050])
+        self.assertEqual([b & 1 for b in clean[-3:]], [0, 0, 1])
+        self.assertEqual([b & 1 for b in after[-3:]], [0, 0, 1])
+
+    def test_within_the_margin_the_slow_follow_is_unchanged(self):
+        _, base = self.a1([40000, 40100])
+        self.assertEqual(base, [40000, 40002])          # 1/50 of 100
+
+    def test_no_recovery_while_a_channel_is_touched(self):
+        """B2 touched from index 1: the hold block runs before the B block, so
+        A1 sees B2's bit from the frame before and takes one last step."""
+        frames = [(40000, {})] + [(40300, {"B2": 45000})] * 4 + [(40300, {})] * 2
+        bits, base = self.run_a1(frames)
+        self.assertTrue(all(b >> zones.INDEX["B2"] & 1 for b in bits[1:5]))
+        self.assertEqual(base, [40000, 40001, 40001, 40001, 40001, 40001, 40002])
+
+    def test_no_recovery_at_or_above_half_the_threshold(self):
+        """A1 threshold 1200: 590 over the baseline recovers, 600 (= 1200/2)
+        does not, although both are under the variance limit of 1000. A hand
+        hovering still over the zone cannot lift it past half a threshold."""
+        thr = (1200,) + THR[1:]
+        _, base = self.a1([40000] + [40590] * 2, thr)
+        self.assertEqual(base, [40000, 40001, 40002])
+        bits, base = self.a1([40000] + [40600] * 2, thr)
+        self.assertEqual(base, [40000, 40000, 40000])
+        self.assertEqual(set(bits), {0})
 
 
 class FloatTests(ReplayCase):
@@ -460,8 +591,9 @@ class GuardTests(ReplayCase):
         self.assertIn(f"{release}={header[release] + 1}", engine.defines())
         self.assertEqual(engine.header_differences(),
                          [f"{release}: firmware {header[release] + 1}, header {header[release]}"])
-        # CFG_CONST is a fixed 24 x u16 record; the release-tail constants came
-        # later and replay from the header at the revision FW_ALGO_HASH names.
+        # CFG_CONST is a fixed 24 x u16 record; the release-tail and A/D idle
+        # baseline constants came later and replay from the header at the
+        # revision FW_ALGO_HASH names.
         self.assertEqual(engine.unrecorded_referenced(), UNRECORDED_CONSTANTS)
         what_if = engine.derive(defines={"CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES": 2})
         self.assertEqual(what_if.constants[release], header[release] + 1)

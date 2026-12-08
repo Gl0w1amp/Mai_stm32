@@ -40,6 +40,11 @@
 
 #define CAPSENSE_BASELINE_FALL_DENOMINATOR 5
 
+/* Hold-block (A/D) idle baseline, see capsense_update_idle_baseline(): the
+ * counts per frame it climbs towards a raw above RISE_MARGIN (and under half
+ * the zone's threshold) while no channel is touched. */
+#define CAPSENSE_BASELINE_RECOVER_STEP 1
+
 #define CAPSENSE_TOUCH_ENTER_CONFIRM_SAMPLES 1
 
 #define CAPSENSE_TOUCH_RELEASE_CONFIRM_SAMPLES 2

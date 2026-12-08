@@ -176,7 +176,8 @@ uint8_t capsense_hold_index_for_logical(uint8_t logical_index)
 	return 0xFF;
 }
 
-static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, uint16_t raw, uint16_t variance_limit);
+static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, uint16_t raw, uint16_t variance_limit,
+		uint16_t recover_limit);
 
 
 void capsense_input_snapshot_publish(void)
@@ -246,7 +247,34 @@ static void capsense_start_hold_contact(uint8_t logical, uint8_t hold_index, uin
 	capsense_hold_baseline_cooldown[hold_index] = CAPSENSE_BASELINE_COOLDOWN_FRAMES;
 }
 
-static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, uint16_t raw, uint16_t variance_limit)
+static uint8_t capsense_any_touch(void)
+{
+	for (uint8_t i = 0; i < CAPSENSE_CHANNEL_COUNT; i++) {
+		if (capsense_touch_status[i] != 0) {
+			return 1u;
+		}
+	}
+	return 0u;
+}
+
+/* Idle baseline of a hold-block (A/D) zone.
+ * - Under the baseline it falls by a fifth of the gap, as before.
+ * - Up to RISE_MARGIN above it, it follows slowly (1/50), as before.
+ * - Above the margin and under recover_limit (the caller's cap, at most
+ *   variance_limit) it used to stay put. A hand moving in drives one-frame
+ *   negative spikes of several hundred counts; each pulled the baseline down a
+ *   fifth of the way and nothing brought it back, so the zone's delta read
+ *   high for the rest of the session, and once that offset passed the margin
+ *   the baseline stopped following any upward drift of the raw as well. Now
+ *   the baseline climbs CAPSENSE_BASELINE_RECOVER_STEP per frame there, but
+ *   only while no channel reports a touch: while a hand is on the panel it
+ *   does not move. The touch bits are this pass's for the zones already
+ *   processed and the previous frame's for the rest, which at worst delays a
+ *   step by one frame.
+ * The fall, which decides how soon a zone is ready again after a real drop,
+ * is the same as on v1.7.2-beta.1. */
+static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, uint16_t raw, uint16_t variance_limit,
+		uint16_t recover_limit)
 {
 	uint16_t baseline = capsense_baseline[channel];
 	uint32_t updated = baseline;
@@ -262,13 +290,19 @@ static void capsense_update_idle_baseline(uint8_t hold_index, uint8_t channel, u
 				return;
 			}
 		}
-		if ((((uint32_t) baseline + variance_limit) <= raw) ||
-				(((uint32_t) baseline + CAPSENSE_BASELINE_RISE_MARGIN) < raw)) {
+		if (((uint32_t) baseline + variance_limit) <= raw) {
 			return;
 		}
-		updated = ((uint32_t) baseline * (CAPSENSE_BASELINE_RISE_DENOMINATOR - CAPSENSE_BASELINE_RISE_NUMERATOR)) +
-				((uint32_t) raw * CAPSENSE_BASELINE_RISE_NUMERATOR);
-		updated /= CAPSENSE_BASELINE_RISE_DENOMINATOR;
+		if (((uint32_t) baseline + CAPSENSE_BASELINE_RISE_MARGIN) < raw) {
+			if ((((uint32_t) baseline + recover_limit) <= raw) || capsense_any_touch()) {
+				return;
+			}
+			updated = (uint32_t) baseline + CAPSENSE_BASELINE_RECOVER_STEP;
+		} else {
+			updated = ((uint32_t) baseline * (CAPSENSE_BASELINE_RISE_DENOMINATOR - CAPSENSE_BASELINE_RISE_NUMERATOR)) +
+					((uint32_t) raw * CAPSENSE_BASELINE_RISE_NUMERATOR);
+			updated /= CAPSENSE_BASELINE_RISE_DENOMINATOR;
+		}
 	}
 
 	/* A weighted mean of two uint16_t values, so it fits. No ceiling: the old
@@ -338,7 +372,8 @@ static void capsense_process_hold_block(uint8_t logical_start, uint8_t hold_offs
 				capsense_hold_prev_raw[hold_index] = raw;
 				capsense_hold_release_level[hold_index] =
 						capsense_dynamic_release_threshold(enter_threshold, capsense_hold_peak_envelope[hold_index]);
-				capsense_update_idle_baseline(hold_index, channel, raw, CAPSENSE_BASELINE_VARIANCE_A);
+				capsense_update_idle_baseline(hold_index, channel, raw, CAPSENSE_BASELINE_VARIANCE_A,
+						static_release_threshold);
 				capsense_freeze[channel] = capsense_baseline[channel];
 				continue;
 			}
@@ -371,7 +406,8 @@ static void capsense_process_hold_block(uint8_t logical_start, uint8_t hold_offs
 				capsense_hold_prev_raw[hold_index] = raw;
 				capsense_hold_release_level[hold_index] =
 						capsense_dynamic_release_threshold(enter_threshold, capsense_hold_peak_envelope[hold_index]);
-				capsense_update_idle_baseline(hold_index, channel, raw, CAPSENSE_BASELINE_VARIANCE_A);
+				capsense_update_idle_baseline(hold_index, channel, raw, CAPSENSE_BASELINE_VARIANCE_A,
+						static_release_threshold);
 				capsense_freeze[channel] = capsense_baseline[channel];
 			}
 			continue;

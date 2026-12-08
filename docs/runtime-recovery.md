@@ -135,6 +135,102 @@ frame counter, last-good tick) is unchanged.
   the first good frame: they parse one layout only, so no frame can be
   misaligned.
 
+## A/D idle baseline *(after v1.7.2-beta.1)*
+
+Field report: after some play, the outer ring's idle values in the Universals
+Hub climb (up to 143 of a 170 threshold on one zone) while B, C and E stay at
+2. The Hub shows `delta * 999 / 16384 + 2`, so one display unit is about 16
+counts.
+
+The A and D zones run the hold machine. Its idle baseline
+(`capsense_update_idle_baseline()`) was one-sided: it fell by a fifth of any
+dip, but rose only while the raw stayed within
+`CAPSENSE_BASELINE_RISE_MARGIN` (128) of it.
+
+A hand moving in drives one-frame negative spikes of up to several hundred
+counts. The field traces of 2026-09-25 show them on A1 and A2, down to -376.
+Each spike pulled the baseline down by 40 to 76. After two spikes close
+together the raw sat more than 128 above the baseline, and the baseline never
+rose again until a link reset or a reboot. It sank as far as the deepest spike.
+
+That offset is added to every delta of the zone, so the zone grew more
+sensitive as the session went on. An offset that reaches the threshold is a
+phantom touch. Worse, once the offset passed the margin the baseline also
+stopped following any upward drift of the raw, so a slow warm-up of the panel
+went straight into the delta as well. B, C and E use a symmetric average and
+never had this.
+
+One change, in the idle branch only:
+
+| Constant | Value | Rule |
+|---|---|---|
+| `CAPSENSE_BASELINE_RECOVER_STEP` | 1 | With the raw above the margin and under min(variance limit 1000, threshold / 2), the baseline climbs 1 count per frame, but only while no channel reports a touch. |
+
+- An offset that has formed is returned at one count per PSoC frame, in the
+  frames with no touch anywhere. The touch bits that gate it are this pass's
+  for the zones already processed and the previous frame's for the rest, so a
+  step comes at most one frame late.
+- An upward drift of the raw is followed again.
+- A hand held still over a zone, touching nothing, can lift the baseline by at
+  most half a threshold, at one count per frame. When the hand leaves, the
+  baseline comes down at the usual fall rate.
+- An offset above the band is not recovered and stays until a reseed. For
+  example, 2300 counts against a threshold of 2755 is above the band, because
+  the band ends at the variance limit of 1000. The recovery is what keeps such
+  an offset from building up in the first place (touch case
+  `test_an_offset_over_the_recovery_band_is_not_recovered`).
+
+What stays the same: the fall (a fifth of the gap per frame, which decides how
+soon a zone is ready again after a real drop), the slow follow inside the
+margin, the enter and release decisions, the freeze reference of a held
+contact, the release tail and the B/C/E path. Per frame the change costs one
+compare, plus a scan of the 34 touch bits on frames where a zone sits in the
+recovery band.
+
+The step is per PSoC frame. The board in the traces sends about 72 frames per
+second; on a faster PSoC it acts proportionally faster in wall-clock time.
+
+A per-frame cap on the fall (16 counts on the first deep frame) was built and
+replayed as well, and left out. It also needs a flag bit in the checkpoint
+and delays a lasting drop by one frame. On the traces, with the recovery
+already in, it changed nothing measurable: 9.18 % against 9.27 % of untouched
+A/D frames over 0.1 threshold. Without the recovery it did not stop the
+offset. Its one gain is a synthetic worst case, a one-frame spike every half
+second with a touch between each pair: the recovery alone settles about 240
+counts under the idle level and returns once the spikes stop (touch case
+`test_spikes_between_touches_stay_bounded_and_recover`).
+
+### Replay of the field traces
+
+18 field sessions (178,118 PSoC frames, one board, A threshold 1936, D 788)
+were replayed through the real `capsense_core.c` and compared with
+`v1.7.2-beta.1`.
+
+| | Starts on the same frame | Starts later | Gone | Ends earlier |
+|---|---|---|---|---|
+| Recovery | 34,997 of 35,074 | 78 by one frame, 1 by two | 9 | 22 |
+
+- No touch starts earlier, and no new touch appears.
+- Every touch that starts later or is gone is offset removal, not lost
+  sensitivity. Measured against the zone's own idle floor (the 10th percentile
+  of its raw 5 to 60 frames before the touch):
+  - the released baseline sat 0.00 to 0.26 thresholds under the floor;
+  - the new one sits 0.23 under to 0.02 over, never higher;
+  - these touches crossed the threshold only by the offset: their delta at the
+    start was 1.00 to 1.19 thresholds, and the peak of the vanished ones 1.00
+    to 1.15.
+- The earlier ends are on zones whose offset recovered. A held contact is
+  measured against the baseline frozen at its start, so with the offset gone
+  its delta falls under the release level a frame sooner.
+- Against the game's own judgement log (15 sessions, 7,552 judged notes),
+  every note is judged with the same result as on `v1.7.2-beta.1`.
+- Played back to back from a clean boot (the three sessions of 2026-10-01
+  that are minutes apart), the release's idle offsets reach A1 0.20, A8 0.19
+  and A2 0.18 of the threshold; with the recovery no A/D zone is over 0.05.
+  With an upward raw drift of 1500 counts added over those sessions, the
+  release reaches A1 0.71 and A2 0.61 (the baseline no longer follows once the
+  offset passed the margin); with the recovery no A/D zone is over 0.05.
+
 ## WS2812 DMA recovery
 
 The LED task recovers a TIM3 channel 2 DMA error on its next service pass, or a
@@ -604,7 +700,7 @@ without it the fixture crashes on MinGW-w64 when built at `-Os`.
 | `test_verify_firmware.py` | 6 | `scripts/verify_firmware.py` |
 | `test_touch_trace.py` | 45 | The [touch trace](touch-trace.md). Complete `usb_reporter.c`, `capsense_core.c`, `input_snapshot.c`, `touch_trace.c` and the `0x2D` handler, driven one 1 ms pass at a time against a fake USB host. Without a lease, every endpoint's (pass, payload) sequence of a 10 s session (debug, RAW_34, benchmark, both CDC streams, a bus reset, a silent link, a link reset, a half-written sheet) equals the same fixture built from `662da98`; with a lease every non-trace report is unchanged, trace reports go only at 2 or 3 ms into the window and last in their pass, and a skipped poll after a 3 ms report delays but never changes mode 1. SOF-placed passes: the no-lease session is byte-identical to `662da98` too; a PSoC at 333 fps with 12-bit values is recorded whole, 90 % and more as FRAME_P, the trace in slots 2 to 4, STATUS at once when the game path changes; a host that polls inside the pass moves it once; FRAME_P at the edges of ABS12 and DELTA12 (shifts 0, 2 and 4, +2047 / -2048, the next value falling back to two reports); a lost report leaves the FRAME_P after it undecodable up to the next FRAME_A + FRAME_B, never wrong. Frames (both encodings), CFG, checkpoints, PUBLISH and STATUS against the algorithm's ground truth; the trace replayed through the real `capsense_check()` from every checkpoint (also after a sheet write that moves an active hold onto a standard channel, at 100 fps with a loss and at 500 fps, where a config write and a lease re-armed between two frames land while a loss is pending and no sync reason carries the loss; host arithmetic on both sides, so it proves the trace complete, not the image's rounding); lease rules, and a holder that dies or stops ends the stream within 3 s; watchdog and bus-reset accounting; `trace_seq` across refused submits; ports of the Affine_IO v1.1.2 and Hub parsers reject every trace kind. Capture fixture: ISR stamp, take-lock latch, simulator stamp. The monitor's lease frames, capture file and summary; source checks, and `update_version.ps1 -IdentityOnly` (what `build_firmware.ps1 -NoVersionUpdate` runs) renames the built source in a kept header; the size against `662da98`: flash within the measured size the owner set as its gate, RAM within 1.2 KB (skipped without `arm-none-eabi-gcc`) |
 | `test_check_fma_operands.py` | 7 | S1 of the [touch trace](touch-trace.md#replay-identity), `scripts/check_fma_operands.py`: recorded disassembly of the baseline update edited into each variant (fused-baseline, fused-raw, unfused via `vmla`, the image's instructions with the two samples swapped, no update at all) is classified by operand role; `capsense_core.c` built with the Release flags is fused-baseline (skipped without the ARM toolchain); the CI build and `build_firmware.ps1` run the check |
-| `test_capsense_replay.py` | 19 | The touch trace tool's native replay: `tests/native/capsense_replay.c` with the real `capsense_core.c` spliced in. Golden A/D and B/C/E sequences, every channel idling at 65000 without a touch (the A/D baseline is no longer capped at 60000), the float emulation against an exact reference and a sweep of the whole input domain, a 288-byte checkpoint round trip (also a sheet change during a hold), the exact-name `--define` guard and the float rewrite guard; see the [tool's README](../tools/touch_trace/README.md) |
+| `test_capsense_replay.py` | 28 | The touch trace tool's native replay: `tests/native/capsense_replay.c` with the real `capsense_core.c` spliced in. Golden A/D and B/C/E sequences, every channel idling at 65000 without a touch (the A/D baseline is no longer capped at 60000), the [A/D idle baseline](#ad-idle-baseline-after-v172-beta1) (9: the fall unchanged, spikes leaving no offset and staying bounded between touches, recovery at one count per frame, a press after spikes needing the same raw as on a clean baseline, the slow follow inside the margin unchanged, no recovery while any channel is touched, at half a threshold and above or above the variance limit), the float emulation against an exact reference and a sweep of the whole input domain, a 288-byte checkpoint round trip (also a sheet change during a hold), the exact-name `--define` guard and the float rewrite guard; see the [tool's README](../tools/touch_trace/README.md) |
 | `test_touch_trace_tool.py` | 57 | `tools/touch_trace` end to end on synthetic captures made by the firmware's rules: wire format (FRAME_P decode against a reference encoder, the chain after a lost report, trace formats 1 and 2), bench file, boot split, exact replay with resets, stale releases, config changes and a loss, divergence reports, the clock fit (drift, rx stamp glitches, device clock steps), tuned builds and what-ifs, the AquaMai loader and joins, the CLI |
 
 `FW_TEST_REV=<git rev>` makes the harness read firmware source from that revision
@@ -624,6 +720,7 @@ proves nothing. Measured on this tree:
 | `v1.6.2-beta.3` | `test_usb_stack.py` | 6 of 18 fail: halt clear (on `0x02` the status stage is queued, then EP0 STALLs), halt round trip, class request to an endpoint, the composite source check (no short-circuit there), and both missing-endpoint cases (with only the core fix reverted these two fail alone; each of the twelve addresses fails on its own, `0x08` and up also reach the HAL as endpoint 8 or more). Goldens and layout rules pass: the descriptors are unchanged |
 | `v1.6.2-beta.3` | `test_usb_crs.py` | 3 of 5 fail: no CRS configured, nothing in USER CODE, no CRS user at all |
 | `v1.7.0-beta.1` | `test_boot_request_marker.py` | All 5 fail: the clear does not exist there (bench: 0x25, HELLO inside the window, BOOT_APP, then SET_CONTROLLER_ROLE stayed in the bootloader) |
+| `v1.7.2-beta.1` | `test_capsense_replay.py` | The 9 A/D idle baseline tests fail in `setUp` (their constant does not exist there), and the constants guard fails too. With the `setUp` check disabled, 6 of the 9 fail on behavior; the unchanged fall, the slow follow inside the margin and the unrecovered offset above the band pass on both, by design |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_keyboard_keymap.py` | 6 of 10 fail: the 2P keys, the 2P map after a heartbeat hold, the role-change case, both Select cases (`F5` on `PB10`) and the one-read source check. The 1P ring and `F1 F2 F3 Enter` case and the 1P heartbeat case pass: those bytes must not change |
 | `v1.6.2-beta.3` (`0c5a921`) | `test_cdc_live_stream.py` | 4 of 15 fail: the `{HALT}` / `{RSET}` and handshake cases next to a vendor-HID heartbeat, the binary stream following the COM-port heartbeat, the debug-mode exit |
 | `f939b4f~1` | `test_cdc_live_stream.py` | 9 of 15 fail: the four above, the three `{STAT}` cases and the COM-port reclaim case of the first fix, and the unknown-case check (it builds through case 0) |
@@ -868,6 +965,19 @@ with a PSoC.
       flickers or latches partial frames, whether buttons (3 ms scan) and touch RX
       stay clean while it climbs, and whether refresh really resumes after a
       genuine DMA fault.
+
+**A/D idle baseline**
+
+- [ ] On a unit that showed the outer ring's idle values climbing, play a few
+      songs and keep the Universals Hub touch view open between them: A/D idle
+      values stay near those of B/C/E (display 2 to about 10), not tens or
+      more. A RAW_34 capture before and after (`tools/mai_touch_analysis`)
+      tells whether the raw itself moved.
+- [ ] Hold a hand still a few millimetres over an A zone, touching nothing,
+      for 20 s: its idle value shrinks by one count per PSoC frame (the
+      baseline follows the hover) and the baseline never gets more than half a
+      threshold above the true idle level. After the hand is gone a light tap
+      on that zone registers as before within about a third of a second.
 
 **Touch tie-break**
 
